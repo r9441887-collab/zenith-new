@@ -3059,6 +3059,33 @@ func buildBuiltinRules()
 
     addBuiltin("selfhost", "build/zen/astdrv.elf build/zen/parsdrv.elf build/zen/cgdrv.elf", "", 1)
 
+    # --- «часть 23»: ОДИН .elf со всем selfhost-бэкендом -------------------
+    # src/_zall.z спайсит zio/zprep/parser(+ast/lower/opt/lexer)/bugfind/
+    # codegen и прогоняет 7 сьютов (ast, parser, opt, bugfind, codegen,
+    # prep, io). Чистый .z: только бутстрап-компилятор, ни одной g++-инвокации.
+    var allDeps: int = aAlloc(1)
+    poke8(allDeps, 0)
+    glob("src/*.z", allDeps)
+    sAddChar(allDeps, 32)
+    var t3: int = aAlloc(1)
+    poke8(t3, 0)
+    glob("selfhost/*.z", t3)
+    sAdd(allDeps, t3)
+
+    var bAll: int = aAlloc(1)
+    poke8(bAll, 0)
+    sAdd(bAll, "build/linux/zenith src/_zall.z --no-bugfind -o build/zen/zall > build/zen/zall.log 2>&1 || { echo 'zenmake: compile failed: src/_zall.z' >&2; tail -30 build/zen/zall.log >&2; exit 1; }; chmod +x build/zen/zall.elf")
+
+    addBuiltin("build/zen/zall.elf", allDeps, mk, 0)
+    ruleRecipeAdd(ruleFind("build/zen/zall.elf"), bAll)
+
+    addBuiltin("alldrv", "build/zen/zall.elf", "", 1)
+
+    var tstAll: int = aAlloc(1)
+    poke8(tstAll, 0)
+    sAdd(tstAll, "build/zen/zall.elf > build/zen/zall.run.log 2>&1 && echo 'selfhost zall: OK' || { echo 'selfhost zall: FAILED' >&2; tail -20 build/zen/zall.run.log >&2; exit 1; }")
+    addBuiltin("test-alldrv", "alldrv", tstAll, 1)
+
     # --- run them ---------------------------------------------------------
     var tst: int = aAlloc(1)
     poke8(tst, 0)
@@ -3111,7 +3138,8 @@ func printHelp()
     out("\n")
     out("default targets (no C++ is compiled):\n")
     out("  all             alias of selfhost\n")
-    out("  selfhost        build the selfhosted backend drivers from .z only\n")
+    out("  selfhost        build the selfhosted backend drivers from .z only\n")    out("  alldrv          build ONE .elf with the whole selfhost backend (src/_zall.z)\n")
+    out("  test-alldrv     build and run it (7 suites: ast/parser/opt/bugfind/codegen/prep/io)\n")
     out("  test            alias of test-selfhost\n")
     out("  test-selfhost   run the selfhosted smoke tests (ast/parser/codegen)\n")
     out("  clean           remove build/zen\n")
