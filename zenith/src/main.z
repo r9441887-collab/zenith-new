@@ -19,13 +19,13 @@ app linux
 # (parseRun не дедуплицирует — diamond даёт "Duplicate function")
 use ../src/zio
 use ../src/zprep
+use ../src/zdisasm
 use ../selfhost/parser
 use ../selfhost/bugfind
 use codegen
 
 # ===================== temporary C ABI (src/zffi.h) =====================
 
-extern func zffi_disasm(argc: int, argv: int) -> int
 
 # 'zenith new' / '--watch' (src/main.cpp cmdNew / cmdWatch)
 
@@ -1580,7 +1580,9 @@ func main(argc: int, argv: int) -> int
         return cmdBuild(bLib, bugOn, bugStrict)
     end
     if sEq(arg1, "disasm")
-        return zffi_disasm(argc - 2, argv + 8)
+        # как в main.cpp:1218 — аргументы НАЧИНАЮТСЯ с argv[2] (argv[0] —
+        # бинарник, argv[1] — само слово "disasm")
+        return mDisasm(argc - 2, argv + 16)
     end
 
     # ---- single-file mode ----

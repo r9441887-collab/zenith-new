@@ -713,6 +713,9 @@ func cgEmitAsmInstr(mnId: int, o1Id: int, o2Id: int, o3Id: int, ws: int)
             cgAsmRex(w64, r1 >= 8, 0, b2 >= 8)
             emit8(0x8B)
             cgAsmModrm(2, r1, b2)
+            if b2 == 4
+                emit8(0x24)
+            end
             emit32(d2)
             return
         end
@@ -728,6 +731,9 @@ func cgEmitAsmInstr(mnId: int, o1Id: int, o2Id: int, o3Id: int, ws: int)
             cgAsmRex(w64, r2 >= 8, 0, b1 >= 8)
             emit8(0x89)
             cgAsmModrm(2, r2, b1)
+            if b1 == 4
+                emit8(0x24)
+            end
             emit32(d1)
             return
         end
@@ -877,6 +883,24 @@ func cgEmitAsmInstr(mnId: int, o1Id: int, o2Id: int, o3Id: int, ws: int)
         if cgStrIs(mnId, "push") == 1 && t1 == 2
             emit8(0x68)
             emit32(d1)
+            return
+        end
+        return
+    end
+
+    # call r64 (FF /2) / call rel32 (E8): нужно драйверу для вызова
+    # freestanding-блобов (disasm) с рантайм-адресом
+    if cgStrIs(mnId, "call") == 1
+        if t1 == 1
+            cgAsmRex(0, 0, 0, r1 >= 8)
+            emit8(0xFF)
+            cgAsmModrm(3, 2, r1)
+            return
+        end
+        if t1 == 2
+            var relc: int = d1 - (cgCodeLen + 5)
+            emit8(0xE8)
+            emit32(relc)
             return
         end
         return
@@ -1047,6 +1071,9 @@ func cgEmitAsmInstr(mnId: int, o1Id: int, o2Id: int, o3Id: int, ws: int)
             cgAsmRex(w64, r2 >= 8, 0, b1 >= 8)
             emit8(0x87)
             cgAsmModrm(2, r2, b1)
+            if b1 == 4
+                emit8(0x24)
+            end
             emit32(d1)
             return
         end
@@ -1102,6 +1129,9 @@ func cgEmitAsmInstr(mnId: int, o1Id: int, o2Id: int, o3Id: int, ws: int)
             emit8(0x0F)
             emit8(0x01)
             cgAsmModrm(2, d, b1)
+            if b1 == 4
+                emit8(0x24)
+            end
             emit32(d1)
             return
         end

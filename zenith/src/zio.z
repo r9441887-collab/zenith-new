@@ -66,6 +66,26 @@ func sys4(nr: int, a: int, b: int, c: int, d: int) -> int
 end
 
 # номера сисколов x86-64 (syscall ABI)
+# syscall(nr, a, b, c, d, e, f): 6 аргументов — нужен для mmap (прототип
+# 5-аргументного sys4 + r8/r9)
+func sys6(nr: int, a: int, b: int, c: int, d: int, e: int, f: int) -> int
+    asm {
+        mov rax, [rbp-56]
+        mov rdi, [rbp-48]
+        mov rsi, [rbp-40]
+        mov rdx, [rbp-32]
+        mov r10, [rbp-24]
+        mov r8, [rbp-16]
+        mov r9, [rbp-8]
+        syscall
+        mov [rbp-8], rax
+    }
+    return f
+end
+
+const ZSYS_MMAP: int = 9
+const ZSYS_MUNMAP: int = 11
+
 const ZSYS_READ: int = 0
 const ZSYS_WRITE: int = 1
 const ZSYS_OPEN: int = 2

@@ -6986,7 +6986,7 @@ void Codegen::emitAsmInstr(const AsmInstr& instr, int32_t wordSize) {
                 return;
             }
             rex(w64, o1.reg >= 8, false, o2.base >= 8);
-            emit8(0x8B); modrm(2, o1.reg, o2.base);
+            emit8(0x8B); modrm(2, o1.reg, o2.base); if (o2.base == 4) emit8(0x24);
             emit32((uint32_t)o2.disp);
             return;
         }
@@ -6999,7 +6999,7 @@ void Codegen::emitAsmInstr(const AsmInstr& instr, int32_t wordSize) {
                 return;
             }
             rex(w64, o2.reg >= 8, false, o1.base >= 8);
-            emit8(0x89); modrm(2, o2.reg, o1.base);
+            emit8(0x89); modrm(2, o2.reg, o1.base); if (o1.base == 4) emit8(0x24);
             emit32((uint32_t)o1.disp);
             return;
         }
@@ -7100,6 +7100,22 @@ void Codegen::emitAsmInstr(const AsmInstr& instr, int32_t wordSize) {
         return;
     }
 
+    if (m == "call") {
+        // near call rel32 (E8) по метке/адресу в потоке кода, или call r/m64
+        // (FF /2) по регистру — нужно драйверу для вызова freestanding-блобов
+        // (cmd_disasm), чей адрес известен только в рантайме.
+        if (o1.type == 1) {
+            rex(false, false, false, o1.reg >= 8);
+            emit8(0xFF); modrm(3, 2, o1.reg); return;
+        }
+        if (o1.type == 2) {
+            int64_t rel = o1.disp - (int64_t)(code.size() + 5);
+            emit8(0xE8); emit32((uint32_t)rel); return;
+        }
+        unsupported("call");
+        return;
+    }
+
     if (m == "jmp") {
         int64_t rel = o1.disp - (int64_t)(code.size() + 5);
         emit8(0xE9);
@@ -7166,7 +7182,7 @@ void Codegen::emitAsmInstr(const AsmInstr& instr, int32_t wordSize) {
                 return;
             }
             rex(w64, o2.reg >= 8, false, o1.base >= 8);
-            emit8(0x87); modrm(2, o2.reg, o1.base);
+            emit8(0x87); modrm(2, o2.reg, o1.base); if (o1.base == 4) emit8(0x24);
             emit32((uint32_t)o1.disp);
             return;
         }
@@ -7201,7 +7217,7 @@ void Codegen::emitAsmInstr(const AsmInstr& instr, int32_t wordSize) {
         int d = (m == "lgdt") ? 2 : 3;
         if (o1.type == 3) {
             rex(false, false, false, o1.base >= 8);
-            emit8(0x0F); emit8(0x01); modrm(2, d, o1.base);
+            emit8(0x0F); emit8(0x01); modrm(2, d, o1.base); if (o1.base == 4) emit8(0x24);
             emit32((uint32_t)o1.disp);
             return;
         }
