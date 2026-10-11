@@ -324,10 +324,6 @@ func zExeDir(buf: int, cap: int) -> int
     return n
 end
 
-func zGetEnv(name: int) -> int
-    return getenv(name)
-end
-
 func zSleepMs(ms: int)
     usleep(ms * 1000)
 end
@@ -404,4 +400,115 @@ func zpStrGt(a: int, b: int) -> int
         i = i + 1
     end
     return 0
+end
+# ---- строковые варианты (zffi_cwd/zffi_exeDir отдавали char*) ----
+
+# свежая NUL-копия каталога; 0 при ошибке
+func zCwdStr() -> int
+    var buf: int = realloc(0, 4096)
+    if zCwd(buf, 4096) == 0
+        return buf
+    end
+    return 0
+end
+
+# свежая NUL-копия каталога бинарника; 0 при ошибке
+func zExeDirStr() -> int
+    var buf: int = realloc(0, 4096)
+    if zExeDir(buf, 4096) > 0
+        return buf
+    end
+    return 0
+end
+
+# getenv через /proc/self/environ (libc getenv под запретом): возвращает
+# указатель на "NAME=..."-значение или 0
+func zGetEnv(name: int) -> int
+    var ln: int = 0
+    var env: int = zReadFileQuiet("/proc/self/environ", &ln)
+    if env == 0
+        return 0
+    end
+    var nl: int = zLen(name)
+    var i: int = 0
+    while i < ln
+        var m: int = 1
+        var k: int = 0
+        while k < nl
+            if peek8(env + i + k) != peek8(name + k)
+                m = 0
+            end
+            k = k + 1
+        end
+        if m == 1
+            if peek8(env + i + nl) == 61
+                return env + i + nl + 1
+            end
+        end
+        while i < ln
+            if peek8(env + i) == 0
+                i = i + 1
+                i = ln
+            else
+                i = i + 1
+            end
+        end
+    end
+    return 0
+end
+
+# ---- байтовый аккумулятор (zffi_blob* для контейнера ZLIBS) ----
+var gZbBuf: int = 0
+var gZbCap: int = 0
+var gZbLen: int = 0
+
+func zBlobNew()
+    gZbBuf = 0
+    gZbCap = 0
+    gZbLen = 0
+end
+
+func zBlobBytes(p: int, n: int)
+    if gZbLen + n > gZbCap
+        var cap: int = 65536
+        while cap < gZbLen + n
+            cap = cap * 2
+        end
+        gZbBuf = realloc(gZbBuf, cap)
+        gZbCap = cap
+    end
+    var i: int = 0
+    while i < n
+        poke8(gZbBuf + gZbLen + i, peek8(p + i))
+        i = i + 1
+    end
+    gZbLen = gZbLen + n
+end
+
+# little-endian u32, как zffi_blobU32
+func zBlobU32(v: int)
+    zgEnsure(gZbLen + 4)
+    if gZbLen + 4 > gZbCap
+        var cap: int = gZbCap * 2
+        if cap < 65536
+            cap = 65536
+        end
+        gZbBuf = realloc(gZbBuf, cap)
+        gZbCap = cap
+    end
+    poke8(gZbBuf + gZbLen, v & 255)
+    poke8(gZbBuf + gZbLen + 1, (v >> 8) & 255)
+    poke8(gZbBuf + gZbLen + 2, (v >> 16) & 255)
+    poke8(gZbBuf + gZbLen + 3, (v >> 24) & 255)
+    gZbLen = gZbLen + 4
+end
+
+func zBlobWrite(path: int) -> int
+    return zWriteFile(path, gZbBuf, gZbLen)
+end
+
+func zBlobFree()
+    gZbBuf = 0
+    gZbCap = 0
+    gZbLen = 0
 end
