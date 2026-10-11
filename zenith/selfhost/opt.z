@@ -3861,7 +3861,7 @@ func oDeadStoreElimination()
     while i < gFuncN
         var fn: int = gFuncIds[i]
         if azGet(fn, 11) == 0
-            oReadsS(azGet(fn, 9), azGet(fn, 10), gTbGlSet, gNGlSet, 0)
+            oReadsS(azGet(fn, 9), azGet(fn, 10), gPGlSet, gNGlSet, 0)
         end
         i = i + 1
     end
@@ -3873,9 +3873,9 @@ func oDeadStoreElimination()
             gNLocals = 0
             oCollLoc(azGet(fn2, 9), azGet(fn2, 10))
             gNLocRd = 0
-            oReadsS(azGet(fn2, 9), azGet(fn2, 10), gTbLocals, gNLocals, 1)
+            oReadsS(azGet(fn2, 9), azGet(fn2, 10), gPLocals, gNLocals, 1)
             var fa: int = azNodeAddr(fn2)
-            oRemoveDeadStores(fa + 36, fa + 40, gTbLocals, gNLocals, gTbLocRd, gNLocRd, gTbGlRd, gNGlRd, gTbGlSet, gNGlSet)
+            oRemoveDeadStores(fa + 36, fa + 40, gPLocals, gNLocals, gPLocRd, gNLocRd, gPGlRd, gNGlRd, gPGlSet, gNGlSet)
         end
         i = i + 1
     end
