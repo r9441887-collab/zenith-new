@@ -25,17 +25,12 @@ use codegen
 
 # ===================== temporary C ABI (src/zffi.h) =====================
 
-extern func zioErr() -> int
 extern func zffi_readFile(path: int, out: int, outLen: int) -> int
 extern func zffi_readFiles(files: int, n: int, out: int, outLen: int) -> int
 extern func zffi_release(p: int)
 extern func zffi_preprocessIncludes(src: int, len: int, filePath: int, out: int) -> int
 extern func zffi_expandUse(src: int, len: int, baseDir: int, appType: int, out: int) -> int
-extern func zHasNoMain(src: int, len: int) -> int
-extern func zScanAppType(src: int, len: int, out: int, cap: int) -> int
 extern func zffi_parse(src: int, len: int, out: int) -> int
-extern func parseErrMsg() -> int
-extern func parseErrLine() -> int
 extern func zffi_configure(p: int, flags: int, archOpt: int) -> int
 extern func zffi_appType(p: int) -> int
 extern func zffi_arch(p: int) -> int
@@ -47,20 +42,12 @@ extern func zffi_bugfind(p: int, file: int, enabled: int, strict: int) -> int
 extern func zffi_optimize(p: int, optLevel: int, allowPow2: int, keepAll: int, buildMode: int) -> int
 extern func zffi_codegen(p: int, outPath: int, srcPath: int, exeDir: int, isoPath: int, flags: int) -> int
 extern func zffi_free(p: int)
-extern func zExeDirStr() -> int
-extern func zMkdir(path: int) -> int
 extern func zffi_disasm(argc: int, argv: int) -> int
 
 # 'zenith new' / '--watch' (src/main.cpp cmdNew / cmdWatch)
-extern func zOut(s: int)
-extern func zCwdStr() -> int
-extern func zExists(path: int) -> int
-extern func zWriteFile(path: int, content: int) -> int
-extern func zMTime(path: int) -> int
 extern func zffi_launch(argv: int) -> int
 extern func zffi_wait(pid: int) -> int
 extern func zffi_kill(pid: int)
-extern func zSleepMs(ms: int)
 
 # C/C++ mixing (--cc / --cxx)
 extern func zffi_isLibrary(p: int) -> int
@@ -77,19 +64,10 @@ extern func zffi_mixDllFor(ctx: int, sym: int) -> int
 extern func zffi_mixFinish(ctx: int, p: int) -> int
 
 # 'zenith build'
-extern func zpSetReset() -> int
 extern func zffi_prepareSource(filePath: int, appType: int, seen: int, out: int) -> int
-extern func zListZ(dir: int, out: int, max: int) -> int
 extern func zffi_readFileQuiet(path: int, out: int, outLen: int) -> int
 extern func zffi_setIsLibrary(p: int, v: int)
 extern func zffi_bugfindMap(p: int, file: int, lineMap: int, lineMapN: int, enabled: int, strict: int) -> int
-extern func zBlobNew() -> int
-extern func zBlobBytes(b: int, p: int, n: int)
-extern func zBlobU32(b: int, v: int)
-extern func zBlobWrite(b: int, path: int) -> int
-extern func zBlobFree()b: int)
-extern func zRemove(path: int) -> int
-extern func zRmdirIfEmpty(path: int) -> int
 
 extern func getenv(name: int) -> int
 
@@ -179,7 +157,7 @@ var gPad: [1]int
 
 # ===================== C-string helpers =====================
 
-func sLen(p: int) -> int
+func mSLen(p: int) -> int
     var i: int = 0
     while peek8(p + i) != 0
         i = i + 1
@@ -204,8 +182,8 @@ func sEq(p: int, q: int) -> int
 end
 
 func sEndsWith(p: int, suffix: int) -> int
-    var n: int = sLen(p)
-    var m: int = sLen(suffix)
+    var n: int = mSLen(p)
+    var m: int = mSLen(suffix)
     if m > n
         return 0
     end
@@ -235,7 +213,7 @@ end
 
 # Appends the NUL-terminated src to dst; returns dst.
 func sAdd(dst: int, src: int) -> int
-    var d: int = dst + sLen(dst)
+    var d: int = dst + mSLen(dst)
     var i: int = 0
     while 1
         var c: int = peek8(src + i)
@@ -251,7 +229,7 @@ end
 # Appends src[start:stop) to dst; returns dst.
 # (parameter is named start/stop: 'from' is a lexer keyword)
 func sAddRange(dst: int, src: int, start: int, stop: int) -> int
-    var d: int = dst + sLen(dst)
+    var d: int = dst + mSLen(dst)
     var i: int = 0
     while start + i < stop
         poke8(d + i, peek8(src + start + i))
@@ -262,7 +240,7 @@ func sAddRange(dst: int, src: int, start: int, stop: int) -> int
 end
 
 func sAddChar(dst: int, c: int) -> int
-    var d: int = dst + sLen(dst)
+    var d: int = dst + mSLen(dst)
     poke8(d, c)
     poke8(d + 1, 0)
     return dst
@@ -270,7 +248,7 @@ end
 
 # Appends the decimal form of v to dst.
 func sAddInt(dst: int, v: int) -> int
-    var d: int = dst + sLen(dst)
+    var d: int = dst + mSLen(dst)
     var neg: int = 0
     var n: int = v
     if n < 0
@@ -387,7 +365,7 @@ end
 func mkSibling(path: int, ext: int) -> int
     var s: int = compStart(path)
     var d: int = compDot(path)
-    var endOfStem: int = sLen(path)
+    var endOfStem: int = mSLen(path)
     if d > s
         endOfStem = d
     end
@@ -412,7 +390,7 @@ const SRC_MAIN: int = "app console\n\nfunc main() -> int\n    print(\"Hello, Wor
 
 # True when the first n bytes of p are exactly the NUL-terminated string q.
 func sIsN(p: int, n: int, q: int) -> int
-    if sLen(q) != n
+    if mSLen(q) != n
         return 0
     end
     var i: int = 0
@@ -443,7 +421,7 @@ end
 # Drops the last component of an in-place path buffer (std::filesystem
 # path::operator.. handling for lexically_normal).
 func popLast(p: int) -> int
-    var n: int = sLen(p)
+    var n: int = mSLen(p)
     while n > 0
         n = n - 1
         if peek8(p + n) == 47
@@ -460,7 +438,7 @@ end
 func pathNorm(p: int) -> int
     sSet(&gNrm, "")
     var np: int = &gNrm
-    var n: int = sLen(p)
+    var n: int = mSLen(p)
     if n > 0
         if peek8(p) == 47
             sAddChar(&gNrm, 47)
@@ -480,7 +458,7 @@ func pathNorm(p: int) -> int
                 if sIsN(p + st, i - st, "..") == 1
                     popLast(&gNrm)
                 else
-                    var last: int = sLen(&gNrm)
+                    var last: int = mSLen(&gNrm)
                     if last > 0
                         if peek8(np + last - 1) != 47
                             sAddChar(&gNrm, 47)
@@ -491,7 +469,7 @@ func pathNorm(p: int) -> int
             end
         end
     end
-    if sLen(&gNrm) == 0
+    if mSLen(&gNrm) == 0
         sAdd(&gNrm, ".")
     end
     return &gNrm
@@ -652,7 +630,7 @@ func collectImpl(path: int, depth: int) -> int
                 if q1 >= 0 && q2 > q1
                     var full: [4096]int
                     sSet(&full, "")
-                    if sLen(&dirBuf) > 0
+                    if mSLen(&dirBuf) > 0
                         sAdd(&full, &dirBuf)
                         sAddChar(&full, 47)
                     end
@@ -795,16 +773,16 @@ func nextLine(p: int, len: int, pos: int) -> int
     end
     sAddRange(&gTLine, p, st, en)
     var i: int = 0
-    while i < sLen(&gTLine)
+    while i < mSLen(&gTLine)
         var c: int = peek8(tp + i)
         if c == 35 && (i == 0 || peek8(tp + i - 1) == 32 || peek8(tp + i - 1) == 9)
             poke8(tp + i, 0)
-            i = sLen(&gTLine)
+            i = mSLen(&gTLine)
         else
             i = i + 1
         end
     end
-    var t: int = sLen(&gTLine)
+    var t: int = mSLen(&gTLine)
     while t > 0 && (peek8(tp + t - 1) == 32 || peek8(tp + t - 1) == 9)
         t = t - 1
         poke8(tp + t, 0)
@@ -818,7 +796,7 @@ end
 # last path component without extension -> gStem
 func stemOf(path: int) -> int
     var st: int = compStart(path)
-    var en: int = sLen(path)
+    var en: int = mSLen(path)
     var d: int = compDot(path)
     if d > st
         en = d
@@ -864,7 +842,7 @@ func cmdBuild(libModeIn: int, bugOn: int, bugStrict: int) -> int
     var pos: int = 0
     while pos < wlen
         pos = nextLine(wf, wlen, pos)
-        if sLen(&gTLine) > 0
+        if mSLen(&gTLine) > 0
             if sEq(&gTLine, "output dll")
                 libMode = 1
             else
@@ -936,12 +914,12 @@ func cmdBuild(libModeIn: int, bugOn: int, bugStrict: int) -> int
     sSet(&gOwner, "")
     var fi: int = 0
     while fi < gFileN
-        if sLen(&gAppLine) == 0
+        if mSLen(&gAppLine) == 0
             var c: int = 0
             var cl: int = 0
             if zffi_readFileQuiet(gFiles[fi], &c, &cl) == 0
                 var p2: int = 0
-                while p2 < cl && sLen(&gAppLine) == 0
+                while p2 < cl && mSLen(&gAppLine) == 0
                     var e: int = p2
                     while e < cl && peek8(c + e) != 10
                         e = e + 1
@@ -954,7 +932,7 @@ func cmdBuild(libModeIn: int, bugOn: int, bugStrict: int) -> int
                     if st < e
                         sAddRange(&gTLine, c, st, e)
                     end
-                    if sHas(&gTLine, sLen(&gTLine), "app ") == 1 || sEq(&gTLine, "app") == 1
+                    if sHas(&gTLine, mSLen(&gTLine), "app ") == 1 || sEq(&gTLine, "app") == 1
                         sSet(&gAppLine, &gTLine)
                         sSet(&gOwner, gFiles[fi])
                     end
@@ -969,7 +947,7 @@ func cmdBuild(libModeIn: int, bugOn: int, bugStrict: int) -> int
         end
         fi = fi + 1
     end
-    if sLen(&gAppLine) == 0
+    if mSLen(&gAppLine) == 0
         eprintln("Error: no 'app' directive in the project sources")
         eprintln("Add e.g. 'app linux' or 'app console' to the file that has main().")
         return 1
@@ -977,14 +955,14 @@ func cmdBuild(libModeIn: int, bugOn: int, bugStrict: int) -> int
     sSet(&gAppType, "")
     var ap: int = &gAppLine
     var k: int = 0
-    while k < sLen(&gAppLine) && peek8(ap + k) != 32 && peek8(ap + k) != 9
+    while k < mSLen(&gAppLine) && peek8(ap + k) != 32 && peek8(ap + k) != 9
         k = k + 1
     end
-    while k < sLen(&gAppLine) && (peek8(ap + k) == 32 || peek8(ap + k) == 9)
+    while k < mSLen(&gAppLine) && (peek8(ap + k) == 32 || peek8(ap + k) == 9)
         k = k + 1
     end
     var ts: int = k
-    while k < sLen(&gAppLine) && peek8(ap + k) != 32 && peek8(ap + k) != 9
+    while k < mSLen(&gAppLine) && peek8(ap + k) != 32 && peek8(ap + k) != 9
         k = k + 1
     end
     sAddRange(&gAppType, &gAppLine, ts, k)
@@ -1017,9 +995,9 @@ func cmdBuild(libModeIn: int, bugOn: int, bugStrict: int) -> int
                 errLine(zioErr())
                 return 1
             end
-            var fileIsLib: int = zHasNoMain(fileSrc, sLen(fileSrc))
+            var fileIsLib: int = zHasNoMain(fileSrc, mSLen(fileSrc))
             var prog: int = 0
-            var prc: int = zffi_parse(fileSrc, sLen(fileSrc), &prog)
+            var prc: int = zffi_parse(fileSrc, mSLen(fileSrc), &prog)
             zffi_release(fileSrc)
             fileSrc = 0
             if prc != 0
@@ -1106,18 +1084,18 @@ func cmdBuild(libModeIn: int, bugOn: int, bugStrict: int) -> int
         zBlobU32(blob, gBinN)
         var bi: int = 0
         while bi < gBinN
-            zBlobU32(blob, sLen(gBinName[bi]))
-            zBlobBytes(blob, gBinName[bi], sLen(gBinName[bi]))
+            zBlobU32(blob, mSLen(gBinName[bi]))
+            zBlobBytes(blob, gBinName[bi], mSLen(gBinName[bi]))
             zBlobU32(blob, gBinLen[bi])
             zBlobBytes(blob, gBinData[bi], gBinLen[bi])
             bi = bi + 1
         end
         if zBlobWrite(blob, &gTmp) != 0
             eprintln("Error: cannot create libs.dll")
-            zBlobFree()blob)
+            zBlobFree()
             return 1
         end
-        zBlobFree()blob)
+        zBlobFree()
         sSet(&gMsg, "Packed ")
         sAddInt(&gMsg, gBinN)
         sAdd(&gMsg, " DLLs into ")
@@ -1174,10 +1152,10 @@ func cmdBuild(libModeIn: int, bugOn: int, bugStrict: int) -> int
             errLine(zioErr())
             return 1
         end
-        if zHasNoMain(src, sLen(src)) == 1
+        if zHasNoMain(src, mSLen(src)) == 1
             combinedIsLib = 1
         end
-        var slen: int = sLen(src)
+        var slen: int = mSLen(src)
         var p2: int = 0
         while p2 <= slen
             var e: int = p2
@@ -1193,10 +1171,10 @@ func cmdBuild(libModeIn: int, bugOn: int, bugStrict: int) -> int
                 sAddRange(&gTLine, src, st, e)
             end
             var skip: int = 0
-            if sHas(&gTLine, sLen(&gTLine), "app ") == 1 || sEq(&gTLine, "app") == 1
+            if sHas(&gTLine, mSLen(&gTLine), "app ") == 1 || sEq(&gTLine, "app") == 1
                 skip = 1
             end
-            if skip == 0 && firstFile == 0 && sHas(&gTLine, sLen(&gTLine), "@import") == 1
+            if skip == 0 && firstFile == 0 && sHas(&gTLine, mSLen(&gTLine), "@import") == 1
                 skip = 1
             end
             if sEq(&gTLine, "# [no_main]") == 1
@@ -1231,7 +1209,7 @@ func cmdBuild(libModeIn: int, bugOn: int, bugStrict: int) -> int
     end
 
     var prog: int = 0
-    var prc: int = zffi_parse(combined, sLen(combined), &prog)
+    var prc: int = zffi_parse(combined, mSLen(combined), &prog)
     zffi_release(combined)
     combined = 0
     if prc != 0
@@ -1554,7 +1532,7 @@ func main(argc: int, argv: int) -> int
         sAdd(&gTmp, "/")
         var s: int = compStart(inputFile)
         var d: int = compDot(inputFile)
-        var endOfStem: int = sLen(inputFile)
+        var endOfStem: int = mSLen(inputFile)
         if d > s
             endOfStem = d
         end
@@ -1580,7 +1558,7 @@ func main(argc: int, argv: int) -> int
     end
     zffi_release(src)
     src = spliced
-    srcLen = sLen(src)
+    srcLen = mSLen(src)
 
     # ---- expand `use <module>` (the standard library) ----
     # [no_main] — заголовочная директива главного файла (см.
@@ -1607,7 +1585,7 @@ func main(argc: int, argv: int) -> int
     end
     zffi_release(src)
     src = expanded
-    srcLen = sLen(src)
+    srcLen = mSLen(src)
 
     # ---- front end ----
     var prog: int = 0
@@ -1828,14 +1806,14 @@ func main(argc: int, argv: int) -> int
         end
     end
     if zffi_real16(prog) == 1
-        if sEq(&gOut, "a.exe") || sLen(&gOut) == 0
+        if sEq(&gOut, "a.exe") || mSLen(&gOut) == 0
             sSet(&gOut, "a.bin")
         else
             sSet(&gOut, mkExt(&gOut, ".bin"))
         end
     end
     if t == APP_WASM
-        if sEq(&gOut, "a.exe") || sLen(&gOut) == 0
+        if sEq(&gOut, "a.exe") || mSLen(&gOut) == 0
             sSet(&gOut, "a.wasm")
         else
             sSet(&gOut, mkExt(&gOut, ".wasm"))
@@ -1843,13 +1821,13 @@ func main(argc: int, argv: int) -> int
     end
     if t == APP_LINUX
         if zffi_objOutput(prog) == 1
-            if sEq(&gOut, "a.exe") || sLen(&gOut) == 0
+            if sEq(&gOut, "a.exe") || mSLen(&gOut) == 0
                 sSet(&gOut, "a.o")
             else
                 sSet(&gOut, mkExt(&gOut, ".o"))
             end
         else if zffi_koDriver(prog) == 1
-            if sEq(&gOut, "a.exe") || sLen(&gOut) == 0
+            if sEq(&gOut, "a.exe") || mSLen(&gOut) == 0
                 sSet(&gOut, "a.ko")
             else
                 sSet(&gOut, mkExt(&gOut, ".ko"))
@@ -1859,7 +1837,7 @@ func main(argc: int, argv: int) -> int
             if sourceIsLib == 1 || libMode == 1
                 ext = ".so"
             end
-            if sEq(&gOut, "a.exe") || sLen(&gOut) == 0
+            if sEq(&gOut, "a.exe") || mSLen(&gOut) == 0
                 sSet(&gOut, "a")
                 sAdd(&gOut, ext)
             else
