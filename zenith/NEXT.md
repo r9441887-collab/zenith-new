@@ -2855,6 +2855,49 @@ parse/optimize/bugfind/codegen/configure/глобалы/launch-wait-kill).
 «Сделано 04.10 — шаг 2» (no-args/--help/--version/badcmd/missing-file/-o/
 --obj/new/build/build --lib/смесь --cc/--cxx/--watch).
 
+## 11.10 (часть 24) — драйвер снят с zffi полностью; остался только mix
+
+**Сделано (коммиты acc1424..340147c):**
+
+- **`src/main.z` больше не зовёт zffi** в компиляционном конвейере: чтение
+  файлов, include/use-сплайсы, парсер (parseRun), оптимизатор (oOptRun),
+  багчек (bfRun), кодоген (cgBind+cgGenerateWide+zWriteFile), configure —
+  всё на `.z`. Программные флаги — драйверские глобалы поверх gH.
+- **`zenith-z` собран и проверен**: `--version`, диагностика отсутствующих
+  файлов, компиляции plain/-2r/-3r, `new`+`build` через workspace.zen —
+  **элф байт-в-байт идентичен C++ `zenith`**.
+- **`launch/wait/kill` — сисколы** (zLaunch=zfork57+zexecve59 с envp из
+  /proc/self/environ, zWait=wait4 61 → WEXITSTATUS, zKill=kill9+wait4).
+- **`disasm` переписан на `.z`** (`src/zdisasm.z`): PT_LOAD/PE-обход,
+  mmap RWX сисколом, вызов blob по SysV (6 регистровых + 2 стековых).
+  Паритет с C++-командой: 4 комбинации опций + 3 ошибки CLI — байт-в-байт.
+- **Энкодер ассемблера пополнен**: нативный `call` (FF /2 регистр, E8 rel32)
+  и — важнее — **SIB-байт при базе rsp** (rm=4): без него любая
+  `mov [rsp+X], r` собиралась в мусор (objdump: `0x48000000(%rax,%rax,1)`).
+  Правки в обоих энкодерах (codegen.cpp + cg_asm.z).
+- **Текущий остаток extern'ов в main.z — ровно 11: `zffi_mix*`.**
+
+**План порта mix (последний кусок self-hosting'а драйвера) — инвентаризация:**
+
+| файл | строк | что |
+|---|---|---|
+| src/mix.cpp (+mix.h) | 1472 | MixContext: mangleName, addSource (запуск gcc/g++), prelinkWindows, разбор .o, раскладка секций, релокации, finish |
+| src/mixobj.cpp (+mixobj.h) | 557 | парсер relocatable-объектов (ELF ET_REL: секции/символы/релокации) |
+| src/syslibs.cpp | 674 | linuxSonameFor/mingwDllFor + **DSO-проба** (парсинг .dynsym системных .so с кэшем) |
+
+Порядок стадий (каждая с паритет-тестом против C++ `zenith --cc ...`):
+1. **syslibs** → `src/zsyslibs.z`: таблицы имён (kWin32ApiNames) + проба
+   через свой ELF-парсер (.dynsym) — самодостаточно, сразу проверяемо:
+   linuxSonameFor/sym → одинаковый ответ с C++.
+2. **mixobj** → `src/zmixobj.z`: ET_REL-парсер (шаг 0 addSource) — принимает
+   байты .o, отдаёт секции/символы/релокации; тест — распарсить .o,
+   собранный gcc, и сверить счётчики с C++.
+3. **mix** → `src/zmix.z`: mangleName (уже выведен: `_Z<len><name>` +
+   коды типов), addSource (gcc через zLaunch + временные файлы через
+   zWriteFile), раскладка/релокации, finish; PE-ветка (prelinkWindows,
+   инъекция extern'ов) — PE-слой 2, можно оставить на потом с cgErrSet.
+Сборка g++/ld по-прежнему через zLaunch — это тулчейн, а не C++-бэкенд.
+
 ## Грабли (проверенные ранее, не наступать повторно)
 
 - **`alloc()` внутри кодогена — это bump-хип в `.bss` эмитируемой
