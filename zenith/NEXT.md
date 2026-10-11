@@ -2765,6 +2765,84 @@ size`, **но rc=0 и сломанный ELF всё равно выписыва�
 - `--no-opt` во всех проверках обязателен (optimizer.cpp в selfhost
   не портирован).
 
+## 11.10 (часть 23) — self-host слоя драйвера: syscall-конвейер готов, main.z ждёт переключения
+
+**Готово и проверено (коммиты 5a9c9a5..611d399):**
+
+- **`src/zio.z` — ОС-примитивы драйвера на СЫРЫХ СИСКОЛАХ** (libc запрещена
+  правилом пользователя). Обёртки `sys1..sys4` написаны в `asm {}` по
+  канону `bfSys1` (bugfind.z:102): rax=номер, аргументы rdi/rsi/rdx/r10
+  (**4-й аргумент сискола — r10, не rcx**), результат возвращается записью
+  в слот последнего параметра кадра. Раскладка слотов (cgSetupFunc):
+  первый объявленный параметр — на самом ДАЛЁКОМ слоте, последний на
+  `[rbp-8]`. Номера: read=0 write=1 open=2 close=3 stat=4 nanosleep=35
+  getcwd=79 mkdir=83 rmdir=84 unlink=87 readlink=89 getdents64=217.
+  `opendir/readdir` → `getdents64` + обход linux_dirent64 (reclen — u16,
+  читать двумя байтами!). Память — билдин `alloc` + grow-копирование
+  (приём `cgEnsure`); `free` — билдин кодогена, не звать.
+  API: zReadFile/zReadFileQuiet/zWriteFile/zExists/zMTime/zMkdir/zRemove/
+  zRmdirIfEmpty/zOut/zOutSlice/zCwd/zCwdStr/zExeDir/zExeDirStr/zGetEnv/
+  zSleepMs/zListZ(сортирует, как std::sort в zffi_listZ)/zioErr*/zg*-буфер/
+  zBlob*(ZLIBS-контейнер)/zGrow.
+- **`src/zprep.z` — порт текстового конвейера** (stripHeaderDirectives,
+  preprocessIncludes, expandUseDirectives=use_resolver.cpp, hasNoMain,
+  scanAppType, prepareSource). **Байт-в-байт совпадает с C++
+  `build/linux/srcprep_dump`** на реальных исходниках (включая сплайсы
+  parser+opt+codegen по 2.6 МБ). Модуль БЕЗ `use` (лист, forward-ссылки
+  на zio, как cg_asm.z).
+- **`selfhost/opt.z` — oOptRun**: точка входа оптимизатора на чистом .z
+  (без моста): findReachable + DCE (пересборка окон H_FUNCS/H_GLOBALS) +
+  speedReduce + цикл пассов. **Паритет с C++ на -1r/-2r/-3r** (см. коммит
+  01d359e: 4 программы, числа совпадают точно). Попутно вычищены целые
+  классы багов: таблицы gTb* использовались как указатели (segфолт),
+  слоты узлов без +8-заголовка (tag+line!), окна тел fa+36/40 → fa+44/48.
+  **ВАЖНО (грабли):** в .z `peek32(имя_массива + off)` и передача массива
+  в параметр ПАДАЮТ — только `var p: int = &arr` (как cgErrSet) или
+  параметр-указатель; размер массива — только числовой литерал;
+  `print(x)` печатает ЧИСЛО (строку по рантайм-указателю — через
+  zOutSlice/write); `from`/`app` — зарезервированные слова лексера.
+
+**Следующий шаг — переключить `src/main.z` (239 вызовов zffi_*):**
+
+Подключить: `use ../src/zio`, `use ../src/zprep`,
+`use ../selfhost/parser` (тащит ast/lower/opt/lexer), `use ../selfhost/bugfind`,
+`use codegen`. Порядок цепочки обязателен: каждый модуль ровно один раз.
+
+Карта замен (сигнатуры отличаются!):
+
+| zffi_* | замена | примечание |
+|---|---|---|
+| `err()` | `zioErr()` | |
+| `out(s)` | `zOut(s)` | |
+| `readFile(path,&p,&n)` | `p = zReadFile(path,&n)` | возврат: 0=ошибка |
+| `readFileQuiet` | то же через zReadFileQuiet | всегда валидный ptr |
+| `readFiles(files,n,&p,&n)` | цикл: первый файл целиком, остальные после zStripHeaderDirectives + "\n" | портировать в main.z |
+| `preprocessIncludes(src,len,file,&out)` | `zgReset(); zPreprocessIncludes(p,n,dir,0); out=zgFinish()` | ошибка через zpErrIs() |
+| `expandUse(src,len,base,app,&out)` | `zgReset(); zExpandUse(...)` | результат по zUseChanged() |
+| `hasNoMain` | `zHasNoMain` | сигнатура та же |
+| `scanAppType` | `zScanAppType` | та же |
+| `setNew()` | `zpSetReset()` | |
+| `prepareSource(file,&app,seen,&out)` | `zPrepareSource(file, app, &out, &outLen)` | appType входом |
+| `parse(src,len,&prog)` | `prc = parseRun(src,len); prog = parseOutPtr()` | blob живёт до parseRelease() |
+| `parseErr()/parseLine()` | `parseErrMsg()/parseErrLine()` | |
+| `configure(prog,flags,arch)` | cg-глобалы: cgObjOutput/cgKoDriverFlag/cgLibOutput | см. zffi_configure |
+| `appType/arch/real16/hasFunctions/objOutput/koDriver(prog)` | `gH[H_APPTYPE]/gH[H_ARCH]/(gH[H_FLAGS] & FLAG_REAL16)/gH[H_FUNCS+1]>0` + драйверские глобалы | gH из ast.z |
+| `isLibrary/setIsLibrary` | драйверский глобал + cgLibOutput | |
+| `optimize(prog,l,ap,keep,mode)` | `oOptRun(l, ap, isLib, koDriver, arch)` | level 0..3 |
+| `bugfind(prog,file,on,strict)` | `bfBind(prog, len); n = bfRun(); печать как zffi_bugfind` | warnings в stderr |
+| `codegen(prog,out,src,exe,iso,flags)` | cg-глобалы из flags + `cgGenerateWide()` + `zWriteFile(out, cgImg, cgImgLen)` | только Linux-ELF; PE/EFI/KO — слой 2, оставить cgErrSet |
+| `blobNew/Bytes/U32/Write/Free` | `zBlobNew/zBlobBytes/zBlobU32/zBlobWrite/zBlobFree` | |
+| `mkdir/exists/mtime/writeFile/remove/rmdirIfEmpty/cwd/exeDir/listZ/sleepMs` | `zMkdir/zExists/zMTime/zWriteFile/zRemove/zRmdirIfEmpty/zCwdStr/zExeDirStr/zListZ/zSleepMs` | cwd/exeDir возвращают ptr |
+| `free/release(p)` | убрать (alloc-буферы живут до конца процесса) | |
+| `getenv(n)` | `zGetEnv(n)` | |
+| `launch/wait/kill` | syscall-обёртки в zio.z (fork=57 execve=59 wait4=61 kill=62) | нужен sys5/sys6 |
+| `mix*`, `disasm` | **ОСТАВИТЬ extern** | по природе C++-тулчейн (g++/cmd_disasm) |
+
+Проверка после переключения: `make -f Makefile.linux zdriver`, затем
+паритет `build/linux/zenith-z` против `build/linux/zenith` по командам из
+«Сделано 04.10 — шаг 2» (no-args/--help/--version/badcmd/missing-file/-o/
+--obj/new/build/build --lib/смесь --cc/--cxx/--watch).
+
 ## Грабли (проверенные ранее, не наступать повторно)
 
 - **`alloc()` внутри кодогена — это bump-хип в `.bss` эмитируемой
