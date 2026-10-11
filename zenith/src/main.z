@@ -28,9 +28,6 @@ use codegen
 extern func zffi_disasm(argc: int, argv: int) -> int
 
 # 'zenith new' / '--watch' (src/main.cpp cmdNew / cmdWatch)
-extern func zffi_launch(argv: int) -> int
-extern func zffi_wait(pid: int) -> int
-extern func zffi_kill(pid: int)
 
 # C/C++ mixing (--cc / --cxx)
 extern func zffi_mixNew(target: int, cOptLevel: int) -> int
@@ -864,7 +861,7 @@ func watchRelaunch() -> int
         eprintln(" not built yet")
         return 0
     end
-    gGamePid = zffi_launch(&gGameArgv)
+    gGamePid = zLaunch(&gGameArgv)
     if gGamePid > 0
         zOut("[watch] running ")
         zOut(gOutPtr)
@@ -878,12 +875,12 @@ end
 
 func watchRebuild() -> int
     if gGamePid > 0
-        zffi_kill(gGamePid)
+        zKill(gGamePid)
         gGamePid = -1
     end
     zSleepMs(40)
     oLine("[watch] building...")
-    var code: int = zffi_wait(zffi_launch(&gArgv))
+    var code: int = zWait(zLaunch(&gArgv))
     watchRefresh()
     if code != 0
         sSet(&gMsg, "[watch] build failed (exit ")
