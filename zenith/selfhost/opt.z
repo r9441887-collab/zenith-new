@@ -4189,51 +4189,51 @@ func oInlineStmt(sid: int)
     var t: int = azTag(sid)
     var a: int = azNodeAddr(sid)
     if t == N_VARDECL
-        oTryInline(a + 28)
+        oTryInline(a + 36)
         return
     end
     if t == N_RETURN
-        oTryInline(a + 0)
+        oTryInline(a + 8)
         return
     end
     if t == N_EXPRSTMT
-        oTryInline(a + 0)
+        oTryInline(a + 8)
         return
     end
     if t == N_ASSIGN
-        oTryInline(a + 12)
-        oTryInline(a + 16)
+        oTryInline(a + 20)
+        oTryInline(a + 24)
         return
     end
     if t == N_PTRASSIGN
-        oTryInline(a + 0)
-        oTryInline(a + 4)
+        oTryInline(a + 8)
+        oTryInline(a + 12)
         return
     end
     if t == N_IF
-        oTryInline(a + 0)
-        oInlineBlock(a + 4, a + 8)
+        oTryInline(a + 8)
         oInlineBlock(a + 12, a + 16)
+        oInlineBlock(a + 20, a + 24)
         return
     end
     if t == N_WHILE
-        oTryInline(a + 0)
-        oInlineBlock(a + 4, a + 8)
+        oTryInline(a + 8)
+        oInlineBlock(a + 12, a + 16)
         return
     end
     if t == N_LOOP
-        oInlineBlock(a + 0, a + 4)
+        oInlineBlock(a + 8, a + 12)
         return
     end
     if t == N_FOR
-        oTryInline(a + 4)
-        oTryInline(a + 8)
         oTryInline(a + 12)
-        oInlineBlock(a + 16, a + 20)
+        oTryInline(a + 16)
+        oTryInline(a + 20)
+        oInlineBlock(a + 24, a + 28)
         return
     end
     if t == N_SWITCH
-        oTryInline(a + 0)
+        oTryInline(a + 8)
         var cs: int = azGet(sid, 1)
         var cl: int = azGet(sid, 2)
         var k: int = 0
