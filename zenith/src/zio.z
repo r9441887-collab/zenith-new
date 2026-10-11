@@ -1,32 +1,85 @@
-# src/zio.z — ОС-примитивы драйвера на чистом .z (без zffi/main.cpp).
+# src/zio.z — ОС-примитивы драйвера на ЧИСТЫХ СИСКОЛАХ (x86-64).
 #
-# zffi.cpp подменивал их libc/C++-обёртками; здесь всё то же самое, но
-# вызывается напрямую через extern-мост Zenith (тот же механизм, что уже
-# использует src/_cgfront.z: open/read/write/close). Драйвер — хостовый
-# инструмент, поэтому libc здесь легитимна; артефакты, которые он СОБИРАЕТ,
-# по-прежнему не должны содержать extern-путей («только syscall», часть 21).
+# Правило юнита: libc запрещена — только syscall. Обёртки следуют канону
+# из selfhost/bugfind.z (bfSys1): аргументы читаются из слотов кадра,
+# номер сискола в rax, аргументы в rdi/rsi/rdx/r10/r8/r9 (4-й аргумент
+# сискола — r10, НЕ rcx), результат возвращается записью в слот последнего
+# параметра и обычным `return`.
+#
+# Раскладка слотов (cgSetupFunc: off = -(paramBytes - slot*8), все параметры
+# int): первый объявленный параметр — на самом ДАЛЁКОМ слоте, последний на
+# [rbp-8]. Для N параметров: param i (0-based) лежит в [rbp - 8*(N - i)].
 #
 # Семантика ошибок повторяет zffi.cpp: всё, что не удалось, кладётся в
-# zioErr (указатель на NUL-терминированный буфер) и возвращается 1.
+# zioErr (NUL-терминированный буфер) и возвращается 0/1.
 
-# ---- libc (только хостовый драйвер) ----
-extern func open(path: int, flags: int, mode: int) -> int
-extern func read(fd: int, buf: int, n: int) -> int
-extern func write(fd: int, buf: int, n: int) -> int
-extern func close(fd: int) -> int
-extern func stat(path: int, buf: int) -> int
-extern func mkdir(path: int, mode: int) -> int
-extern func unlink(path: int) -> int
-extern func rmdir(path: int) -> int
-extern func opendir(path: int) -> int
-extern func readdir(dir: int) -> int
-extern func closedir(dir: int) -> int
-extern func getenv(name: int) -> int
-extern func getcwd(buf: int, n: int) -> int
-extern func readlink(path: int, buf: int, n: int) -> int
-extern func usleep(us: int) -> int
+# ---- сискольные обёртки ----
 
-# слот ошибки: zffi.cpp держал std::string gErr, здесь — 512-байтовый буфер
+# syscall(nr, a): rax=nr, rdi=a
+func sys1(nr: int, a: int) -> int
+    asm {
+        mov rax, [rbp-16]
+        mov rdi, [rbp-8]
+        syscall
+        mov [rbp-8], rax
+    }
+    return a
+end
+
+# syscall(nr, a, b): +rsi=b
+func sys2(nr: int, a: int, b: int) -> int
+    asm {
+        mov rax, [rbp-24]
+        mov rdi, [rbp-16]
+        mov rsi, [rbp-8]
+        syscall
+        mov [rbp-8], rax
+    }
+    return b
+end
+
+# syscall(nr, a, b, c): +rdx=c
+func sys3(nr: int, a: int, b: int, c: int) -> int
+    asm {
+        mov rax, [rbp-32]
+        mov rdi, [rbp-24]
+        mov rsi, [rbp-16]
+        mov rdx, [rbp-8]
+        syscall
+        mov [rbp-8], rax
+    }
+    return c
+end
+
+# syscall(nr, a, b, c, d): 4-й аргумент — в r10 (сискольная ABI)
+func sys4(nr: int, a: int, b: int, c: int, d: int) -> int
+    asm {
+        mov rax, [rbp-40]
+        mov rdi, [rbp-32]
+        mov rsi, [rbp-24]
+        mov rdx, [rbp-16]
+        mov r10, [rbp-8]
+        syscall
+        mov [rbp-8], rax
+    }
+    return d
+end
+
+# номера сисколов x86-64 (syscall ABI)
+const ZSYS_READ: int = 0
+const ZSYS_WRITE: int = 1
+const ZSYS_OPEN: int = 2
+const ZSYS_CLOSE: int = 3
+const ZSYS_STAT: int = 4
+const ZSYS_NANOSLEEP: int = 35
+const ZSYS_GETCWD: int = 79
+const ZSYS_MKDIR: int = 83
+const ZSYS_RMDIR: int = 84
+const ZSYS_UNLINK: int = 87
+const ZSYS_READLINK: int = 89
+const ZSYS_GETDENTS64: int = 217
+
+# ---- слот ошибки ----
 var zioErrBuf: [512]int
 var zioErrN: int = 0
 
@@ -74,8 +127,21 @@ func zLen(p: int) -> int
     return i
 end
 
-# ---- байтовый буфер с ростом (realloc; см. примечание cg_emit.z про free) ----
-extern func realloc(p: int, n: int) -> int
+# ---- байтовый буфер с ростом ----
+# libc запрещена, поэтому рост — как в cgEnsure кодогена: свежий alloc +
+# копирование старого содержимого (free — билдин кодогена, не зовём).
+func zGrow(p: int, oc: int, nc: int) -> int
+    if p == 0
+        return alloc(nc)
+    end
+    var q: int = alloc(nc)
+    var i: int = 0
+    while i < oc
+        poke8(q + i, peek8(p + i))
+        i = i + 1
+    end
+    return q
+end
 
 var zgBuf: int = 0
 var zgCap: int = 0
@@ -93,7 +159,7 @@ func zgEnsure(n: int)
     while cap < n
         cap = cap * 2
     end
-    zgBuf = realloc(zgBuf, cap)
+    zgBuf = zGrow(zgBuf, zgLen, cap)
     zgCap = cap
 end
 
@@ -117,7 +183,7 @@ func zgAddLit(lit: int)
     zgAddSlice(lit, zLen(lit))
 end
 
-# NUL-терминированная копия текущего содержимого (парсеру нужен ноль на конце)
+# NUL-терминированная копия текущего содержимого
 func zgFinish() -> int
     zgEnsure(zgLen + 1)
     poke8(zgBuf + zgLen, 0)
@@ -127,10 +193,10 @@ end
 # ---- файлы ----
 
 # прочитать файл целиком: (ptr, len); при ошибке ptr=0 и zioErr заполнен.
-# BOM, как в readFileInto (zffi.cpp:63-75), срезается.
+# BOM (EF BB BF) срезается — как в readFileInto (zffi.cpp:63-75).
 func zReadFile(path: int, outLen: int) -> int
     poke32(outLen, 0)
-    var fd: int = open(path, 0, 0)
+    var fd: int = sys3(ZSYS_OPEN, path, 0, 0)
     if fd < 0
         zioErrSetLit("cannot open file '")
         zioErrSetSlice(path, zLen(path))
@@ -140,18 +206,18 @@ func zReadFile(path: int, outLen: int) -> int
         return 0
     end
     var cap: int = 65536
-    var buf: int = realloc(0, cap)
+    var buf: int = alloc(cap)
     var tot: int = 0
-    var n: int = read(fd, buf, cap)
+    var n: int = sys3(ZSYS_READ, fd, buf, cap)
     while n > 0
         tot = tot + n
         if tot + 4096 > cap
             cap = cap * 2
-            buf = realloc(buf, cap)
+            buf = zGrow(buf, tot, cap)
         end
-        n = read(fd, buf + tot, cap - tot)
+        n = sys3(ZSYS_READ, fd, buf + tot, cap - tot)
     end
-    close(fd)
+    sys1(ZSYS_CLOSE, fd)
     var len: int = tot
     if len >= 3
         if peek8(buf) == 239
@@ -172,66 +238,67 @@ func zReadFile(path: int, outLen: int) -> int
     return buf
 end
 
-# тихий вариант (без ошибок) — для проб существования/чтения
+# тихий вариант (без ошибок) — для проб существования/чтения; всегда
+# возвращает валидный указатель (даже пустой), как dupBuf("") в zffi.cpp
 func zReadFileQuiet(path: int, outLen: int) -> int
-    var fd: int = open(path, 0, 0)
+    var fd: int = sys3(ZSYS_OPEN, path, 0, 0)
     if fd < 0
-        var e: int = realloc(0, 4)
+        var e: int = alloc(4)
         poke8(e, 0)
         poke32(outLen, 0)
         return e
     end
     var cap: int = 65536
-    var buf: int = realloc(0, cap)
+    var buf: int = alloc(cap)
     var tot: int = 0
-    var n: int = read(fd, buf, cap)
+    var n: int = sys3(ZSYS_READ, fd, buf, cap)
     while n > 0
         tot = tot + n
         if tot + 4096 > cap
             cap = cap * 2
-            buf = realloc(buf, cap)
+            buf = zGrow(buf, tot, cap)
         end
-        n = read(fd, buf + tot, cap - tot)
+        n = sys3(ZSYS_READ, fd, buf + tot, cap - tot)
     end
-    close(fd)
+    sys1(ZSYS_CLOSE, fd)
     poke32(outLen, tot)
     return buf
 end
 
 # записать (path, ptr, n) целиком; 0 — успех, 1 — ошибка
+# O_WRONLY|O_CREAT|O_TRUNC = 1|64|512 = 577, режим 0755 = 493
 func zWriteFile(path: int, buf: int, n: int) -> int
-    var fd: int = open(path, 577, 493)
+    var fd: int = sys3(ZSYS_OPEN, path, 577, 493)
     if fd < 0
         return 1
     end
     var off: int = 0
     while off < n
-        var w: int = write(fd, buf + off, n - off)
+        var w: int = sys3(ZSYS_WRITE, fd, buf + off, n - off)
         if w <= 0
-            close(fd)
+            sys1(ZSYS_CLOSE, fd)
             return 1
         end
         off = off + w
     end
-    close(fd)
+    sys1(ZSYS_CLOSE, fd)
     return 0
 end
 
 # общий буфер под struct stat (x86-64 glibc: st_mtime по смещению 88).
-# free — это БИЛДИН кодогена (codegen.cpp:3076), звать его из .z нельзя,
-# поэтому буфер живёт всю жизнь процесса (драйвер одноразовый).
+# free — билдин кодогена, поэтому буфер живёт всю жизнь процесса.
 var zioStatBuf: int = 0
 
 func zioStat() -> int
     if zioStatBuf == 0
-        zioStatBuf = realloc(0, 256)
+        zioStatBuf = alloc(256)
     end
     return zioStatBuf
 end
 
 # существует ли путь (любой тип): stat == 0
 func zExists(path: int) -> int
-    if stat(path, zioStat()) == 0
+    if sys3(ZSYS_STAT, path, zioStat(), 0) == 0
         return 1
     end
     return 0
@@ -239,7 +306,7 @@ end
 
 # mtime как zffi_mtime: unix-секунды из st_mtime; -1 при ошибке
 func zMTime(path: int) -> int
-    if stat(path, zioStat()) != 0
+    if sys3(ZSYS_STAT, path, zioStat(), 0) != 0
         return 0 - 1
     end
     var buf: int = zioStat()
@@ -249,34 +316,34 @@ func zMTime(path: int) -> int
 end
 
 func zMkdir(path: int) -> int
-    if mkdir(path, 493) != 0
+    if sys2(ZSYS_MKDIR, path, 493) != 0
         return 1
     end
     return 0
 end
 
 func zRemove(path: int) -> int
-    if unlink(path) != 0
+    if sys1(ZSYS_UNLINK, path) != 0
         return 1
     end
     return 0
 end
 
 func zRmdirIfEmpty(path: int) -> int
-    if rmdir(path) != 0
+    if sys1(ZSYS_RMDIR, path) != 0
         return 1
     end
     return 0
 end
 
-# печать строки по РАНТАЙМ-указателю: `print` в .z печатает число, а литерал
-# — строку, поэтому гоняем байты сами (это и была семантика zffi_out =
-# std::cout << string; main.z и держал zffi_out, а не print)
+# печать строки по РАНТАЙМ-указателю: `print` в .z печатает число, а
+# литерал — строку, поэтому гоняем байты сами сисколом write(1, ...)
+# (это и была семантика zffi_out = std::cout << string)
 func zOut(s: int)
     var n: int = zLen(s)
     var off: int = 0
     while off < n
-        var w: int = write(1, s + off, n - off)
+        var w: int = sys3(ZSYS_WRITE, 1, s + off, n - off)
         if w <= 0
             off = n
         else
@@ -289,7 +356,7 @@ end
 func zOutSlice(p: int, n: int)
     var off: int = 0
     while off < n
-        var w: int = write(1, p + off, n - off)
+        var w: int = sys3(ZSYS_WRITE, 1, p + off, n - off)
         if w <= 0
             off = n
         else
@@ -298,17 +365,17 @@ func zOutSlice(p: int, n: int)
     end
 end
 
-# текущий рабочий каталог в (buf, cap); -1 при ошибке
+# текущий рабочий каталог в (buf, cap); -1 при ошибке (getcwd=79)
 func zCwd(buf: int, cap: int) -> int
-    if getcwd(buf, cap) == 0
+    if sys2(ZSYS_GETCWD, buf, cap) < 0
         return 0 - 1
     end
     return 0
 end
 
-# каталог самого бинарника через /proc/self/exe; длина или 0
+# каталог самого бинарника через /proc/self/exe (readlink=89); длина или 0
 func zExeDir(buf: int, cap: int) -> int
-    var n: int = readlink("/proc/self/exe", buf, cap - 1)
+    var n: int = sys3(ZSYS_READLINK, "/proc/self/exe", buf, cap - 1)
     if n <= 0
         return 0
     end
@@ -324,88 +391,23 @@ func zExeDir(buf: int, cap: int) -> int
     return n
 end
 
+# usleep -> nanosleep(35) с timespec на пару слотов буфера
 func zSleepMs(ms: int)
-    usleep(ms * 1000)
+    var ts: int = alloc(16)
+    # struct timespec на x86-64: tv_sec и tv_nsec — по 8 байт; 4-байтовая
+    # запись уезжает в старшую половину tv_sec (сон на века — поймано)
+    poke32(ts, ms / 1000)
+    poke32(ts + 4, 0)
+    poke32(ts + 8, (ms % 1000) * 1000000)
+    poke32(ts + 12, 0)
+    sys2(ZSYS_NANOSLEEP, ts, 0)
 end
 
-# собрать в `out` (массив указателей, cap мест) имена *.z в каталоге dir;
-# возвращает количество. struct dirent (glibc/x86-64): d_name по смещению 19.
-func zListZ(dir: int, out: int, max: int) -> int
-    var d: int = opendir(dir)
-    if d == 0
-        return 0
-    end
-    var n: int = 0
-    var ent: int = readdir(d)
-    while ent != 0
-        if n >= max
-            break
-        end
-        var nm: int = ent + 19
-        var l: int = zLen(nm)
-        if l > 2
-            if peek8(nm + l - 1) == 122
-                if peek8(nm + l - 2) == 46
-                    # копия имени в свежий буфер — dirent живёт только до
-                    # следующего readdir
-                    var cp: int = realloc(0, l + 1)
-                    var i: int = 0
-                    while i < l
-                        poke8(cp + i, peek8(nm + i))
-                        i = i + 1
-                    end
-                    poke8(cp + l, 0)
-                    poke32(out + n * 8, cp)
-                    n = n + 1
-                end
-            end
-        end
-        ent = readdir(d)
-    end
-    closedir(d)
-    # zffi_listZ сортирует имена (std::sort, zffi.cpp:534) — порядок важен
-    # для детерминированного вывода команды `build`
-    var i: int = 0
-    while i < n
-        var j: int = 0
-        while j + 1 < n
-            if zpStrGt(peek32(out + j * 8), peek32(out + (j + 1) * 8)) == 1
-                var a: int = peek32(out + j * 8)
-                var b: int = peek32(out + (j + 1) * 8)
-                poke32(out + j * 8, b)
-                poke32(out + (j + 1) * 8, a)
-            end
-            j = j + 1
-        end
-        i = i + 1
-    end
-    return n
-end
-
-# сравнение NUL-терминированных строк (1 = a > b) — для сортировки zListZ
-func zpStrGt(a: int, b: int) -> int
-    var i: int = 0
-    while 1
-        var ca: int = peek8(a + i)
-        var cb: int = peek8(b + i)
-        if ca > cb
-            return 1
-        end
-        if ca < cb
-            return 0
-        end
-        if ca == 0
-            return 0
-        end
-        i = i + 1
-    end
-    return 0
-end
 # ---- строковые варианты (zffi_cwd/zffi_exeDir отдавали char*) ----
 
 # свежая NUL-копия каталога; 0 при ошибке
 func zCwdStr() -> int
-    var buf: int = realloc(0, 4096)
+    var buf: int = alloc(4096)
     if zCwd(buf, 4096) == 0
         return buf
     end
@@ -414,15 +416,15 @@ end
 
 # свежая NUL-копия каталога бинарника; 0 при ошибке
 func zExeDirStr() -> int
-    var buf: int = realloc(0, 4096)
+    var buf: int = alloc(4096)
     if zExeDir(buf, 4096) > 0
         return buf
     end
     return 0
 end
 
-# getenv через /proc/self/environ (libc getenv под запретом): возвращает
-# указатель на "NAME=..."-значение или 0
+# getenv через /proc/self/environ (libc getenv запрещён): возвращает
+# указатель на значение "NAME=..." или 0
 func zGetEnv(name: int) -> int
     var ln: int = 0
     var env: int = zReadFileQuiet("/proc/self/environ", &ln)
@@ -457,6 +459,88 @@ func zGetEnv(name: int) -> int
     return 0
 end
 
+# ---- каталоги: getdents64 (217), libc opendir/readdir запрещены ----
+# struct linux_dirent64 { u64 ino; s64 off; u16 reclen; u8 type; char name[] }
+# — d_name по смещению 19 (как у struct dirent)
+
+# собрать в `out` (массив указателей, cap мест) имена *.z в каталоге dir;
+# возвращает количество. Имена копируются в свежие буферы.
+func zListZ(dir: int, out: int, max: int) -> int
+    var fd: int = sys3(ZSYS_OPEN, dir, 0, 0)
+    if fd < 0
+        return 0
+    end
+    var buf: int = alloc(32768)
+    var n: int = 0
+    var cnt: int = sys3(ZSYS_GETDENTS64, fd, buf, 32768)
+    var pos: int = 0
+    while cnt > 0 && pos < cnt && n < max
+        # reclen — u16: читаем двумя байтами (peek32 захватил бы type+имя)
+        var reclen: int = peek8(buf + pos + 16) + peek8(buf + pos + 17) * 256
+        if reclen <= 0
+            cnt = 0
+        else
+            var nm: int = buf + pos + 19
+            var l: int = zLen(nm)
+            if l > 2
+                if peek8(nm + l - 1) == 122
+                    if peek8(nm + l - 2) == 46
+                        # копия имени: буфер перезапишется следующим read'ом
+                        var cp: int = alloc(l + 1)
+                        var i: int = 0
+                        while i < l
+                            poke8(cp + i, peek8(nm + i))
+                            i = i + 1
+                        end
+                        poke8(cp + l, 0)
+                        poke32(out + n * 8, cp)
+                        n = n + 1
+                    end
+                end
+            end
+            pos = pos + reclen
+        end
+    end
+    sys1(ZSYS_CLOSE, fd)
+    # сортировка как std::sort в zffi_listZ (zffi.cpp:534) — порядок важен
+    # для детерминированного вывода команды `build`
+    var i2: int = 0
+    while i2 < n
+        var j: int = 0
+        while j + 1 < n
+            if zpStrGt(peek32(out + j * 8), peek32(out + (j + 1) * 8)) == 1
+                var a: int = peek32(out + j * 8)
+                var b: int = peek32(out + (j + 1) * 8)
+                poke32(out + j * 8, b)
+                poke32(out + (j + 1) * 8, a)
+            end
+            j = j + 1
+        end
+        i2 = i2 + 1
+    end
+    return n
+end
+
+# сравнение NUL-терминированных строк (1 = a > b) — для сортировки zListZ
+func zpStrGt(a: int, b: int) -> int
+    var i: int = 0
+    while 1
+        var ca: int = peek8(a + i)
+        var cb: int = peek8(b + i)
+        if ca > cb
+            return 1
+        end
+        if ca < cb
+            return 0
+        end
+        if ca == 0
+            return 0
+        end
+        i = i + 1
+    end
+    return 0
+end
+
 # ---- байтовый аккумулятор (zffi_blob* для контейнера ZLIBS) ----
 var gZbBuf: int = 0
 var gZbCap: int = 0
@@ -474,7 +558,7 @@ func zBlobBytes(p: int, n: int)
         while cap < gZbLen + n
             cap = cap * 2
         end
-        gZbBuf = realloc(gZbBuf, cap)
+        gZbBuf = zGrow(gZbBuf, gZbLen, cap)
         gZbCap = cap
     end
     var i: int = 0
@@ -487,13 +571,12 @@ end
 
 # little-endian u32, как zffi_blobU32
 func zBlobU32(v: int)
-    zgEnsure(gZbLen + 4)
     if gZbLen + 4 > gZbCap
-        var cap: int = gZbCap * 2
-        if cap < 65536
-            cap = 65536
+        var cap: int = 65536
+        while cap < gZbLen + 4
+            cap = cap * 2
         end
-        gZbBuf = realloc(gZbBuf, cap)
+        gZbBuf = zGrow(gZbBuf, gZbLen, cap)
         gZbCap = cap
     end
     poke8(gZbBuf + gZbLen, v & 255)

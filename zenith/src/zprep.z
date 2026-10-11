@@ -105,7 +105,7 @@ end
 # ---- примитивы строк ----
 
 func zpCopy(p: int, n: int) -> int
-    var buf: int = realloc(0, n + 1)
+    var buf: int = alloc(n + 1)
     var i: int = 0
     while i < n
         poke8(buf + i, peek8(p + i))
@@ -192,7 +192,8 @@ end
 # S_IFREG = 0x8000
 func zIsRegularFile(path: int) -> int
     var st: int = zioStat()
-    if stat(path, st) != 0
+    # сискол stat(4) через обёртку zio.z — libc запрещена
+    if sys3(4, path, st, 0) != 0
         return 0
     end
     var mode: int = peek32(st + 24)
@@ -207,7 +208,7 @@ end
 
 func zpJoin(dir: int, dirLen: int, name: int, nameLen: int) -> int
     var n: int = dirLen + 1 + nameLen
-    var buf: int = realloc(0, n + 1)
+    var buf: int = alloc(n + 1)
     var i: int = 0
     while i < dirLen
         poke8(buf + i, peek8(dir + i))
@@ -239,7 +240,7 @@ end
 # lexical-нормализация (fs::path::lexically_normal — ключ include-guard)
 func zpNormalize(p: int) -> int
     var n: int = zLen(p)
-    var buf: int = realloc(0, n + 4)
+    var buf: int = alloc(n + 4)
     var l: int = 0
     var i: int = 0
     while i < n
@@ -297,7 +298,7 @@ end
 
 # canonical путь (realpath = weakly_canonical в цикловом стеке use)
 func zpCanon(p: int) -> int
-    var tmp: int = realloc(0, 4096)
+    var tmp: int = alloc(4096)
     if realpath(p, tmp) == 0
         return zpCopy(tmp, zLen(tmp))
     end
@@ -744,12 +745,12 @@ func zExpandUse(p: int, n: int, baseDir: int, appType: int)
         zpRootAdd(zpJoin(baseDir, zLen(baseDir), "include", 7))
     end
     zpRootAdd("include")
-    var cwdBuf: int = realloc(0, 4096)
+    var cwdBuf: int = alloc(4096)
     if zCwd(cwdBuf, 4096) == 0
         zpRootAdd(cwdBuf)
         zpRootAdd(zpJoin(cwdBuf, zLen(cwdBuf), "include", 7))
     end
-    var exeBuf: int = realloc(0, 4096)
+    var exeBuf: int = alloc(4096)
     var el: int = zExeDir(exeBuf, 4096)
     if el > 0
         var up: int = 0
