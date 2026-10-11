@@ -125,7 +125,12 @@ $(ZBIN): $(ZOBJS) $(JS_BLOB) $(ASM_BLOB) $(PARSEROBJ)
 zdriver: $(BIN)
 	rm -f $(ZMAIN)
 	$(MAKE) -f Makefile.linux $(ZMAIN)
-	$(CXX) $(CXXFLAGS) -o $(ZBIN) $(ZOBJS) $(PARSEROBJ) -Wl,-init,zenith_zmain_init
+# Часть 23: main_z.o сам splice-ит selfhost-парсер (use ../selfhost/parser),
+# поэтому его символы (parseRun/parseOut*/...) дублируют parseobj.o. Побеждает
+# ПЕРВОЕ определение (main_z.o идёт раньше), C++-путь parseembed в zenith-z
+# больше не используется; окончательно parseobj.o уйдёт из линковки вместе
+# с удалением C++-ядра.
+	$(CXX) $(CXXFLAGS) -o $(ZBIN) $(ZOBJS) $(PARSEROBJ) -Wl,-init,zenith_zmain_init -Wl,--allow-multiple-definition
 	@chmod +x $(ZBIN)
 
 build/linux/%.o: $(SRC_DIR)/%.cpp

@@ -104,18 +104,19 @@ func zioErrSetLit(lit: int)
 end
 
 # скопировать кусок в слот ошибки (для сообщений с именем файла)
+# ДОПИСЫВАЕТ к текущему сообщению (иначе zioErrSetLit + SetSlice даёт
+# только хвост — поймано на "Error: <путь>" вместо "cannot open file '<путь>'")
 func zioErrSetSlice(p: int, n: int)
     var dst: int = &zioErrBuf
-    if n > 511
-        n = 511
-    end
+    var pos: int = zioErrN
     var i: int = 0
-    while i < n
-        poke8(dst + i, peek8(p + i))
+    while i < n && pos < 510
+        poke8(dst + pos, peek8(p + i))
+        pos = pos + 1
         i = i + 1
     end
-    poke8(dst + n, 0)
-    zioErrN = n
+    poke8(dst + pos, 0)
+    zioErrN = pos
 end
 
 # длина NUL-терминированной строки
@@ -200,9 +201,11 @@ func zReadFile(path: int, outLen: int) -> int
     if fd < 0
         zioErrSetLit("cannot open file '")
         zioErrSetSlice(path, zLen(path))
-        var dst: int = &zioErrBuf + zioErrN
-        poke8(dst, 39)
-        poke8(dst + 1, 0)
+        # НЕ `&buf + n`: у адреса массива сложение масштабируется по
+        # элементам — апостроф уезжал. Сначала связать адрес с int.
+        var dst: int = &zioErrBuf
+        poke8(dst + zioErrN, 39)
+        poke8(dst + zioErrN + 1, 0)
         return 0
     end
     var cap: int = 65536
@@ -315,8 +318,34 @@ func zMTime(path: int) -> int
     return hi * 4294967296 + lo
 end
 
+# как fs::create_directories в zffi_mkdir: создаёт и родителей
 func zMkdir(path: int) -> int
-    if sys2(ZSYS_MKDIR, path, 493) != 0
+    var n: int = zLen(path)
+    var buf: int = alloc(n + 1)
+    var i: int = 0
+    while i < n
+        poke8(buf + i, peek8(path + i))
+        i = i + 1
+    end
+    poke8(buf + n, 0)
+    var j: int = 1
+    while j < n
+        if peek8(buf + j) == 47
+            poke8(buf + j, 0)
+            if zExists(buf) == 0
+                if sys2(ZSYS_MKDIR, buf, 493) != 0
+                    poke8(buf + j, 47)
+                    return 1
+                end
+            end
+            poke8(buf + j, 47)
+        end
+        j = j + 1
+    end
+    if sys2(ZSYS_MKDIR, buf, 493) != 0
+        if zExists(buf) == 1
+            return 0
+        end
         return 1
     end
     return 0
@@ -485,15 +514,26 @@ func zListZ(dir: int, out: int, max: int) -> int
             if l > 2
                 if peek8(nm + l - 1) == 122
                     if peek8(nm + l - 2) == 46
-                        # копия имени: буфер перезапишется следующим read'ом
-                        var cp: int = alloc(l + 1)
+                        # полный путь dir/имя: как it->path().string() в
+                        # zffi_listZ (zffi.cpp:531) — вызывающий открывает
+                        # записи как есть. Копия нужна: буфер перезапишется
+                        # следующим read'ом.
+                        var dl: int = zLen(dir)
+                        var cp: int = alloc(dl + l + 2)
                         var i: int = 0
-                        while i < l
-                            poke8(cp + i, peek8(nm + i))
+                        while i < dl
+                            poke8(cp + i, peek8(dir + i))
                             i = i + 1
                         end
-                        poke8(cp + l, 0)
+                        poke8(cp + dl, 47)
+                        i = 0
+                        while i < l
+                            poke8(cp + dl + 1 + i, peek8(nm + i))
+                            i = i + 1
+                        end
+                        poke8(cp + dl + 1 + l, 0)
                         poke32(out + n * 8, cp)
+        poke32(out + n * 8 + 4, cp / 4294967296)
                         n = n + 1
                     end
                 end
@@ -508,9 +548,9 @@ func zListZ(dir: int, out: int, max: int) -> int
     while i2 < n
         var j: int = 0
         while j + 1 < n
-            if zpStrGt(peek32(out + j * 8), peek32(out + (j + 1) * 8)) == 1
-                var a: int = peek32(out + j * 8)
-                var b: int = peek32(out + (j + 1) * 8)
+            if zpStrGt(zpPtrAt(out + j * 8), zpPtrAt(out + (j + 1) * 8)) == 1
+                var a: int = zpPtrAt(out + j * 8)
+                var b: int = zpPtrAt(out + (j + 1) * 8)
                 poke32(out + j * 8, b)
                 poke32(out + (j + 1) * 8, a)
             end
@@ -519,6 +559,12 @@ func zListZ(dir: int, out: int, max: int) -> int
         i2 = i2 + 1
     end
     return n
+end
+
+# 8-байтовый указатель побайтово (memQ — рантайм-билдин, недоступен в
+# смешанной линковке zenith-z)
+func zpPtrAt(p: int) -> int
+    return peek32(p) + peek32(p + 4) * 4294967296
 end
 
 # сравнение NUL-терминированных строк (1 = a > b) — для сортировки zListZ

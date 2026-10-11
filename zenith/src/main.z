@@ -25,23 +25,6 @@ use codegen
 
 # ===================== temporary C ABI (src/zffi.h) =====================
 
-extern func zffi_readFile(path: int, out: int, outLen: int) -> int
-extern func zffi_readFiles(files: int, n: int, out: int, outLen: int) -> int
-extern func zffi_release(p: int)
-extern func zffi_preprocessIncludes(src: int, len: int, filePath: int, out: int) -> int
-extern func zffi_expandUse(src: int, len: int, baseDir: int, appType: int, out: int) -> int
-extern func zffi_parse(src: int, len: int, out: int) -> int
-extern func zffi_configure(p: int, flags: int, archOpt: int) -> int
-extern func zffi_appType(p: int) -> int
-extern func zffi_arch(p: int) -> int
-extern func zffi_real16(p: int) -> int
-extern func zffi_hasFunctions(p: int) -> int
-extern func zffi_objOutput(p: int) -> int
-extern func zffi_koDriver(p: int) -> int
-extern func zffi_bugfind(p: int, file: int, enabled: int, strict: int) -> int
-extern func zffi_optimize(p: int, optLevel: int, allowPow2: int, keepAll: int, buildMode: int) -> int
-extern func zffi_codegen(p: int, outPath: int, srcPath: int, exeDir: int, isoPath: int, flags: int) -> int
-extern func zffi_free(p: int)
 extern func zffi_disasm(argc: int, argv: int) -> int
 
 # 'zenith new' / '--watch' (src/main.cpp cmdNew / cmdWatch)
@@ -50,7 +33,6 @@ extern func zffi_wait(pid: int) -> int
 extern func zffi_kill(pid: int)
 
 # C/C++ mixing (--cc / --cxx)
-extern func zffi_isLibrary(p: int) -> int
 extern func zffi_mixNew(target: int, cOptLevel: int) -> int
 extern func zffi_mixAdd(ctx: int, path: int, isCpp: int) -> int
 extern func zffi_mixPrelink(ctx: int) -> int
@@ -64,12 +46,226 @@ extern func zffi_mixDllFor(ctx: int, sym: int) -> int
 extern func zffi_mixFinish(ctx: int, p: int) -> int
 
 # 'zenith build'
-extern func zffi_prepareSource(filePath: int, appType: int, seen: int, out: int) -> int
-extern func zffi_readFileQuiet(path: int, out: int, outLen: int) -> int
-extern func zffi_setIsLibrary(p: int, v: int)
-extern func zffi_bugfindMap(p: int, file: int, lineMap: int, lineMapN: int, enabled: int, strict: int) -> int
 
-extern func getenv(name: int) -> int
+
+# ===================== состояние «программы» (часть 23) =====================
+# Раньше это были поля C++ Program за zffi-мостом; теперь держим сами.
+# Программа — ZAST-blob от parseRun, свойства читаются из заголовка gH.
+var gProgLen: int = 0      # длина ZAST-blob (для bfBind)
+var gProgLib: int = 0      # prog.isLibrary
+var gProgObj: int = 0      # prog.objOutput (--obj)
+var gProgKo: int = 0       # prog.koDriver
+var gProgArch: int = 0     # prog.arch (0 = Auto; 1=X86_32 2=X86_64 3=ARM 4=ARM64)
+
+func pAppType() -> int
+    return gH[H_APPTYPE]
+end
+
+func pArch() -> int
+    if gProgArch != 0
+        return gProgArch
+    end
+    return gH[H_ARCH]
+end
+
+func pReal16() -> int
+    if gH[H_FLAGS] & FLAG_REAL16 != 0
+        return 1
+    end
+    return 0
+end
+
+func pHasFuncs() -> int
+    if gH[H_FUNCS + 1] > 0
+        return 1
+    end
+    return 0
+end
+
+# 8-байтовый указатель из массива: memQ/poke64 — рантайм-билдины, а
+# zenith-z линкуется с C++-ядром без зенитовского рантайма, поэтому
+# доступ побайтовый
+func mPtrAt(p: int) -> int
+    return peek32(p) + peek32(p + 4) * 4294967296
+end
+
+# каталог файла ("a/b/c.z" -> "a/b"); 0, если файла нет
+func mDirOf(path: int) -> int
+    var sl: int = compStart(path)
+    if sl <= 0
+        return 0
+    end
+    var buf: int = alloc(sl + 1)
+    var i: int = 0
+    while i < sl
+        poke8(buf + i, peek8(path + i))
+        i = i + 1
+    end
+    poke8(buf + sl, 0)
+    return buf
+end
+
+# zffi_readFiles (main.cpp:1362-1372): первый файл целиком, остальные —
+# после stripHeaderDirectives через '\n'
+func mReadFiles(files: int, n: int, out: int, outLen: int) -> int
+    if n < 1
+        zioErrSetLit("no input file specified")
+        return 1
+    end
+    zgReset()
+    var i: int = 0
+    while i < n
+        var fp: int = mPtrAt(files + i * 8)
+        var ln: int = 0
+        var c: int = zReadFile(fp, &ln)
+        if c == 0
+            return 1
+        end
+        if i > 0
+            zgAddByte(10)
+            zStripHeaderDirectives(c, ln)
+        else
+            zgAddSlice(c, ln)
+        end
+        i = i + 1
+    end
+    zpPtrSet(out, zpCopy(zgFinish(), zgLen))
+    poke32(outLen, zgLen)
+    return 0
+end
+
+# zffi_bugfind/zffi_bugfindMap (zffi.cpp:432): warnings -> stderr,
+# "Bug check: N ..." -> stdout, 1 только в strict
+func mBugFind(blob: int, file: int, enabled: int, strict: int) -> int
+    if enabled == 0
+        return 0
+    end
+    bfFileName(file)
+    bfBind(blob, gProgLen)
+    var n: int = bfRun()
+    var wn: int = bfWarnCount()
+    var i: int = 0
+    while i < wn
+        eprintln(bfWarnAt(i))
+        i = i + 1
+    end
+    if n > 0
+        print("Bug check: ")
+        print(n)
+        print(" potential bug(s) found\n")
+        if strict == 1
+            return 1
+        end
+    end
+    return 0
+end
+
+func mOptWarn(i: int)
+    var kind: int = oWarnKindAt(i)
+    var name: int = azStrPtr(oWarnNameAt(i))
+    if kind == 0
+        eprint("Warning: unused extern function '")
+    else
+        if kind == 1
+            eprint("Warning: unused function '")
+        else
+            eprint("Warning: unused global variable '")
+        end
+    end
+    eprint(name)
+    eprintln("'")
+end
+
+# zffi_optimize: уровень <0 = по умолчанию (Basic); предупреждения DCE —
+# на stderr, как в main.cpp
+func mOptimize(blob: int, level: int, allowPow2: int) -> int
+    var lv: int = level
+    if lv < 0
+        lv = 1
+    end
+    oOptRun(lv, allowPow2, gProgLib, gProgKo, pArch())
+    var wn: int = oWarnCount()
+    var i: int = 0
+    while i < wn
+        mOptWarn(i)
+        i = i + 1
+    end
+    return 0
+end
+
+# zffi_configure (zffi.cpp:332)
+func mConfigure(flags: int, archOpt: int) -> int
+    gProgLib = 0
+    if flags & CFG_NO_MAIN != 0
+        gProgLib = 1
+    end
+    if flags & CFG_LIB != 0
+        gProgLib = 1
+    end
+    if flags & CFG_OBJ != 0
+        gProgObj = 1
+        gProgKo = 1
+        if pAppType() != 8
+            eprintln("Error: --obj emits a Linux ELF object (ET_REL); the source must be 'app linux' or 'app console' on a Linux host.")
+            return 1
+        end
+    end
+    gProgArch = 0
+    if mSLen(archOpt) > 0
+        if zpEqLit(archOpt, mSLen(archOpt), "32bit") == 1
+            gProgArch = 1
+        end
+        if zpEqLit(archOpt, mSLen(archOpt), "64bit") == 1
+            gProgArch = 2
+        end
+        if zpEqLit(archOpt, mSLen(archOpt), "arm") == 1
+            gProgArch = 3
+        end
+        if zpEqLit(archOpt, mSLen(archOpt), "arm64") == 1
+            gProgArch = 4
+        end
+        if gProgArch == 0
+            eprint("Error: unknown architecture option '")
+            eprint(archOpt)
+            eprintln("'")
+            return 1
+        end
+    end
+    return 0
+end
+
+# zffi_codegen (zffi.cpp:748) — слой 1: только Linux-ELF в cgImg + запись
+# файла. KO/PE/EFI/шидеры — слой 2 (ещё на C++-мосту).
+func mCodegen(outPath: int, exeDir: int, isoPath: int, flags: int) -> int
+    if gProgObj == 1
+        eprintln("Error: --obj (KO/ET_REL) ещё на C++-мосту — слой 2")
+        return 2
+    end
+    if pAppType() != 8
+        eprintln("Codegen error: пока поддержан только 'app linux' (слой 1)")
+        return 1
+    end
+    cgBind(parseOutPtr(), gProgLen)
+    cgObjOutput = gProgObj
+    cgKoDriverFlag = gProgKo
+    cgLibOutput = 0
+    if flags & CG_LIBOUT != 0
+        cgLibOutput = 1
+    end
+    cgGenerateWide()
+    if cgHasErr() != 0
+        eprint("Codegen error: ")
+        eprintln(cgErrText())
+        return 1
+    end
+    if zWriteFile(outPath, cgImg, cgImgLen) != 0
+        eprint("Error: cannot write '")
+        eprint(outPath)
+        eprintln("'")
+        return 1
+    end
+    return 0
+end
 
 # zffi_configure flags
 const CFG_OBJ: int = 1
@@ -527,13 +723,13 @@ func cmdNew(projectName: int, libMode: int) -> int
 
     sSet(&gTmp, &gProj)
     sAdd(&gTmp, "/workspace.zen")
-    if zWriteFile(&gTmp, ws) != 0
+    if zWriteFile(&gTmp, ws, mSLen(ws)) != 0
         errLine(zioErr())
         return 1
     end
     sSet(&gTmp, &gProj)
     sAdd(&gTmp, "/src/main.z")
-    if zWriteFile(&gTmp, srcTpl) != 0
+    if zWriteFile(&gTmp, srcTpl, mSLen(srcTpl)) != 0
         errLine(zioErr())
         return 1
     end
@@ -587,7 +783,8 @@ func collectImpl(path: int, depth: int) -> int
 
     var content: int = 0
     var clen: int = 0
-    if zffi_readFile(norm, &content, &clen) != 0
+    content = zReadFile(norm, &clen)
+    if content == 0
         errLine(zioErr())
         return 1
     end
@@ -641,7 +838,6 @@ func collectImpl(path: int, depth: int) -> int
             i = e + 1
         end
     end
-    zffi_release(content)
     return rc
 end
 
@@ -833,7 +1029,8 @@ func cmdBuild(libModeIn: int, bugOn: int, bugStrict: int) -> int
     end
     var wf: int = 0
     var wlen: int = 0
-    if zffi_readFileQuiet(&gTmp, &wf, &wlen) != 0
+    wf = zReadFileQuiet(&gTmp, &wlen)
+    if wlen == 0
         eprintln("Error: cannot open workspace.zen")
         return 1
     end
@@ -865,7 +1062,6 @@ func cmdBuild(libModeIn: int, bugOn: int, bugStrict: int) -> int
             end
         end
     end
-    zffi_release(wf)
     if gDirN < 0
         gDirN = 0
     end
@@ -917,7 +1113,8 @@ func cmdBuild(libModeIn: int, bugOn: int, bugStrict: int) -> int
         if mSLen(&gAppLine) == 0
             var c: int = 0
             var cl: int = 0
-            if zffi_readFileQuiet(gFiles[fi], &c, &cl) == 0
+            c = zReadFileQuiet(gFiles[fi], &cl)
+            if cl > 0
                 var p2: int = 0
                 while p2 < cl && mSLen(&gAppLine) == 0
                     var e: int = p2
@@ -942,7 +1139,6 @@ func cmdBuild(libModeIn: int, bugOn: int, bugStrict: int) -> int
                         p2 = cl + 1
                     end
                 end
-                zffi_release(c)
             end
         end
         fi = fi + 1
@@ -991,14 +1187,15 @@ func cmdBuild(libModeIn: int, bugOn: int, bugStrict: int) -> int
 
             var rc: int = 0
             var fileSrc: int = 0
-            if zffi_prepareSource(file, &gAppType, seen, &fileSrc) != 0
+            var fileSrcLen: int = 0
+            if zPrepareSource(file, &gAppType, &fileSrc, &fileSrcLen) != 0
                 errLine(zioErr())
                 return 1
             end
             var fileIsLib: int = zHasNoMain(fileSrc, mSLen(fileSrc))
-            var prog: int = 0
-            var prc: int = zffi_parse(fileSrc, mSLen(fileSrc), &prog)
-            zffi_release(fileSrc)
+            var prc: int = parseRun(fileSrc, mSLen(fileSrc))
+            var prog: int = parseOutPtr()
+            gProgLen = parseOutLen()
             fileSrc = 0
             if prc != 0
                 if prc == 3
@@ -1018,20 +1215,17 @@ func cmdBuild(libModeIn: int, bugOn: int, bugStrict: int) -> int
                 eprintln(parseErrMsg())
                 return 1
             end
-            zffi_setIsLibrary(prog, fileIsLib)
-            if zffi_bugfind(prog, file, bugOn, bugStrict) != 0
-                zffi_free(prog)
+            gProgLib = fileIsLib
+            if mBugFind(prog, file, bugOn, bugStrict) != 0
                 return 1
             end
-            if zffi_codegen(prog, &gLibPath, 0, compilerPath, 0, CG_LIB + CG_LIBOUT) != 0
+            if mCodegen(&gLibPath, compilerPath, 0, CG_LIB + CG_LIBOUT) != 0
                 eprint("Codegen error in \"")
                 eprint(file)
                 eprint("\": ")
                 eprintln(zioErr())
-                zffi_free(prog)
                 return 1
             end
-            zffi_free(prog)
 
             sSet(&gMsg, "Compiled: \"")
             sAdd(&gMsg, file)
@@ -1043,7 +1237,8 @@ func cmdBuild(libModeIn: int, bugOn: int, bugStrict: int) -> int
                 if gBinN >= 0 && gBinN < 64
                     var bd: int = 0
                     var bl: int = 0
-                    if zffi_readFile(&gLibPath, &bd, &bl) != 0
+                    bd = zReadFile(&gLibPath, &bl)
+                    if bd == 0
                         eprint("Error: cannot read compiled library ")
                         eprintln(&gLibPath)
                         return 1
@@ -1148,7 +1343,8 @@ func cmdBuild(libModeIn: int, bugOn: int, bugStrict: int) -> int
     while fi < gFileN
         var file: int = gFiles[fi]
         var src: int = 0
-        if zffi_prepareSource(file, &gAppType, seen, &src) != 0
+        var srcLen: int = 0
+        if zPrepareSource(file, &gAppType, &src, &srcLen) != 0
             errLine(zioErr())
             return 1
         end
@@ -1203,14 +1399,13 @@ func cmdBuild(libModeIn: int, bugOn: int, bugStrict: int) -> int
                 p2 = slen + 1
             end
         end
-        zffi_release(src)
         firstFile = 0
         fi = fi + 1
     end
 
-    var prog: int = 0
-    var prc: int = zffi_parse(combined, mSLen(combined), &prog)
-    zffi_release(combined)
+    var prc: int = parseRun(combined, mSLen(combined))
+    var prog: int = parseOutPtr()
+    gProgLen = parseOutLen()
     combined = 0
     if prc != 0
         if prc == 2
@@ -1235,20 +1430,18 @@ func cmdBuild(libModeIn: int, bugOn: int, bugStrict: int) -> int
         return 1
     end
 
-    if zffi_hasFunctions(prog) == 0
+    if pHasFuncs() == 0
         eprintln("Error: no functions found in source")
-        zffi_free(prog)
         return 1
     end
 
-    if zffi_bugfindMap(prog, "", &gLF, gLFN, bugOn, bugStrict) != 0
-        zffi_free(prog)
+    if mBugFind(prog, 0, bugOn, bugStrict) != 0
         return 1
     end
 
-    zffi_optimize(prog, -1, 0, 0, 1)
+    mOptimize(prog, -1, 0)
 
-    var t: int = zffi_appType(prog)
+    var t: int = pAppType()
     if t == APP_EFI
         sSet(&gOut, mkExt(&gOut, ".efi"))
     end
@@ -1259,18 +1452,16 @@ func cmdBuild(libModeIn: int, bugOn: int, bugStrict: int) -> int
         sSet(&gOut, mkExt(&gOut, ".wasm"))
     end
 
-    zffi_setIsLibrary(prog, combinedIsLib)
+    gProgLib = combinedIsLib
     var cgf: int = 0
     if combinedIsLib == 1
         cgf = CG_LIB
     end
-    if zffi_codegen(prog, &gOut, 0, compilerPath, 0, cgf) != 0
+    if mCodegen(&gOut, compilerPath, 0, cgf) != 0
         eprint("Codegen error: ")
         eprintln(zioErr())
-        zffi_free(prog)
         return 1
     end
-    zffi_free(prog)
 
     sSet(&gMsg, "Build successful: ")
     sAdd(&gMsg, &gOut)
@@ -1544,20 +1735,21 @@ func main(argc: int, argv: int) -> int
     # ---- read the source ----
     var src: int = 0
     var srcLen: int = 0
-    if zffi_readFiles(&inputs, inputN, &src, &srcLen) != 0
+    if mReadFiles(&inputs, inputN, &src, &srcLen) != 0
         errLine(zioErr())
         return 1
     end
 
     # ---- splice include "file.z" ----
-    var spliced: int = 0
-    if zffi_preprocessIncludes(src, srcLen, inputFile, &spliced) != 0
+    var incDir: int = mDirOf(inputFile)
+    zgReset()
+    zPreprocessIncludes(src, srcLen, incDir, 0)
+    var spliced: int = zgFinish()
+    if zpErrIs() != 0
         errLine(zioErr())
-        zffi_release(src)
         return 1
     end
-    zffi_release(src)
-    src = spliced
+    src = zpCopy(spliced, zgLen)
     srcLen = mSLen(src)
 
     # ---- expand `use <module>` (the standard library) ----
@@ -1577,20 +1769,23 @@ func main(argc: int, argv: int) -> int
     else
         sSet(&gDir, ".")
     end
-    var expanded: int = 0
-    if zffi_expandUse(src, srcLen, &gDir, &appType, &expanded) != 0
+    zgReset()
+    zExpandUse(src, srcLen, &gDir, &appType)
+    if zpErrIs() != 0
         errLine(zioErr())
-        zffi_release(src)
         return 1
     end
-    zffi_release(src)
+    var expanded: int = src
+    if zUseChanged() == 1
+        expanded = zpCopy(zgFinish(), zgLen)
+    end
     src = expanded
     srcLen = mSLen(src)
 
     # ---- front end ----
-    var prog: int = 0
-    var prc: int = zffi_parse(src, srcLen, &prog)
-    zffi_release(src)
+    var prc: int = parseRun(src, srcLen)
+    var prog: int = parseOutPtr()
+    gProgLen = parseOutLen()
     src = 0
     if prc == 1
         eprint("Lexer error: ")
@@ -1636,39 +1831,35 @@ func main(argc: int, argv: int) -> int
     if archOpt == 4
         archStr = "arm64"
     end
-    if zffi_configure(prog, cfgFlags, archStr) != 0
+    if mConfigure(cfgFlags, archStr) != 0
         errLine(zioErr())
-        zffi_free(prog)
         return 1
     end
 
-    if zffi_hasFunctions(prog) == 0
+    if pHasFuncs() == 0
         eprintln("Error: no functions found in source")
-        zffi_free(prog)
         return 1
     end
 
     # ===== C/C++ mixing: compile --cc/--cxx sources, parse the objects =====
     if gCcN > 0 || gCxxN > 0
-        var mt: int = zffi_appType(prog)
+        var mt: int = pAppType()
         if mt == APP_STM32 || mt == APP_WASM
             eprintln("Error: C/C++ mixing is not supported for this target")
-            zffi_free(prog)
             return 1
         end
         if mt == APP_ANDROID
             eprintln("Error: C/C++ mixing is not supported for 'app android' yet (the AArch64 objects would need Bionic, not the host glibc)")
-            zffi_free(prog)
             return 1
         end
         var target: int = MIX_FLAT
-        if zffi_koDriver(prog) == 1
+        if gProgKo == 1
             target = MIX_KO
         else if mt == APP_ARM64
             target = MIX_ARM64
         else if mt == APP_LINUX
             target = MIX_LINUX
-        else if zffi_isLibrary(prog) == 1 || mt == APP_EFI || mt == APP_CONSOLE || mt == APP_GUI
+        else if gProgLib == 1 || mt == APP_EFI || mt == APP_CONSOLE || mt == APP_GUI
             target = MIX_PE
         end
         var cOpt: int = 1
@@ -1680,7 +1871,6 @@ func main(argc: int, argv: int) -> int
         while k < gCcN
             if zffi_mixAdd(mix, gCcs[k], 0) != 0
                 errLine(zioErr())
-                zffi_free(prog)
                 return 1
             end
             k = k + 1
@@ -1689,7 +1879,6 @@ func main(argc: int, argv: int) -> int
         while k < gCxxN
             if zffi_mixAdd(mix, gCxxs[k], 1) != 0
                 errLine(zioErr())
-                zffi_free(prog)
                 return 1
             end
             k = k + 1
@@ -1697,7 +1886,6 @@ func main(argc: int, argv: int) -> int
         if target == MIX_PE
             if zffi_mixPrelink(mix) != 0
                 errLine(zioErr())
-                zffi_free(prog)
                 return 1
             end
         end
@@ -1721,7 +1909,6 @@ func main(argc: int, argv: int) -> int
         end
         if zffi_mixFinish(mix, prog) != 0
             errLine(zioErr())
-            zffi_free(prog)
             return 1
         end
     end
@@ -1730,13 +1917,11 @@ func main(argc: int, argv: int) -> int
     if watchMode == 1
         if prog == 0 || libMode == 1 || libsMode == 1 || embedMode == 1
             eprintln("Error: --watch cannot be combined with library/embed mode")
-            zffi_free(prog)
             return 1
         end
-        var wt: int = zffi_appType(prog)
+        var wt: int = pAppType()
         if wt != APP_CONSOLE && wt != APP_GUI && wt != APP_LINUX
             eprintln("Error: --watch (live reload) works only for 'app console', 'app gui', and 'app linux' targets")
-            zffi_free(prog)
             return 1
         end
         var watchRc: int = 0
@@ -1768,29 +1953,27 @@ func main(argc: int, argv: int) -> int
             gGameArgv[1] = 0
             watchRc = cmdWatch()
         end
-        zffi_free(prog)
         return watchRc
     end
 
     # ---- static bug check (before the optimizer, so it sees the source as
     #      written) ----
-    if zffi_bugfind(prog, inputFile, bugOn, bugStrict) != 0
-        zffi_free(prog)
+    if mBugFind(prog, inputFile, bugOn, bugStrict) != 0
         return 1
     end
 
     # ---- optimize (cliLevel default lives in zffi_optimize) ----
     if noOpt == 0
         var allowPow2: int = 0
-        var t: int = zffi_appType(prog)
+        var t: int = pAppType()
         if t == APP_STM32 || t == APP_ARM64 || t == APP_ANDROID || t == APP_WASM
             allowPow2 = 1
         end
-        zffi_optimize(prog, optLevel, allowPow2, zffi_objOutput(prog), 0)
+        mOptimize(prog, optLevel, allowPow2)
     end
 
     # ---- output file name ----
-    var t: int = zffi_appType(prog)
+    var t: int = pAppType()
     if t == APP_EFI
         if sEq(&gOut, "a.exe")
             sSet(&gOut, "BOOTX64.EFI")
@@ -1805,7 +1988,7 @@ func main(argc: int, argv: int) -> int
             sSet(&gOut, mkExt(&gOut, ".bin"))
         end
     end
-    if zffi_real16(prog) == 1
+    if pReal16() == 1
         if sEq(&gOut, "a.exe") || mSLen(&gOut) == 0
             sSet(&gOut, "a.bin")
         else
@@ -1820,13 +2003,13 @@ func main(argc: int, argv: int) -> int
         end
     end
     if t == APP_LINUX
-        if zffi_objOutput(prog) == 1
+        if gProgObj == 1
             if sEq(&gOut, "a.exe") || mSLen(&gOut) == 0
                 sSet(&gOut, "a.o")
             else
                 sSet(&gOut, mkExt(&gOut, ".o"))
             end
-        else if zffi_koDriver(prog) == 1
+        else if gProgKo == 1
             if sEq(&gOut, "a.exe") || mSLen(&gOut) == 0
                 sSet(&gOut, "a.ko")
             else
@@ -1855,7 +2038,7 @@ func main(argc: int, argv: int) -> int
     # ---- codegen ----
     var cgFlags: int = 0
     if debugInfo == 1
-        if t == APP_BIOS || t == APP_BARE || t == APP_ARM64 || t == APP_ANDROID || t == APP_WASM || zffi_arch(prog) != ARCH_X86_64 || zffi_real16(prog) == 1
+        if t == APP_BIOS || t == APP_BARE || t == APP_ARM64 || t == APP_ANDROID || t == APP_WASM || pArch() != ARCH_X86_64 || pReal16() == 1
             eprintln("Warning: DWARF debug info is not supported for this target; ignoring -g/--debug")
         else
             cgFlags = cgFlags + CG_DEBUG
@@ -1871,20 +2054,10 @@ func main(argc: int, argv: int) -> int
         cgFlags = cgFlags + CG_LIBOUT
     end
 
-    var rc: int = zffi_codegen(prog, &gOut, inputFile, exeDir, isoPath, cgFlags)
-    if rc == 1
-        sSet(&gMsg, "Codegen error: ")
-        sAdd(&gMsg, zioErr())
-        errLine(&gMsg)
-        zffi_free(prog)
-        return 1
-    end
-    if rc == 2
-        errLine(zioErr())
-        zffi_free(prog)
+    # mCodegen печатает ошибки сам (как zffi_codegen через gErr)
+    if mCodegen(&gOut, exeDir, isoPath, cgFlags) != 0
         return 1
     end
 
-    zffi_free(prog)
     return 0
 end

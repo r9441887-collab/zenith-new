@@ -104,6 +104,13 @@ end
 
 # ---- примитивы строк ----
 
+# запись 8-байтового указателя в int*-параметр: poke32 оставляет старшую
+# половину нулевой, а куча zenith-z живёт выше 4ГБ (поймано сегфолтом)
+func zpPtrSet(p: int, v: int)
+    poke32(p, v & 4294967295)
+    poke32(p + 4, v / 4294967296)
+end
+
 func zpCopy(p: int, n: int) -> int
     var buf: int = alloc(n + 1)
     var i: int = 0
@@ -900,10 +907,10 @@ func zPrepareSource(filePath: int, appType: int, out: int, outLen: int) -> int
         return 1
     end
     if zpChanged == 0
-        poke32(out, src)
+        zpPtrSet(out, src)
         poke32(outLen, srcLen)
     else
-        poke32(out, zgFinish())
+        zpPtrSet(out, zgFinish())
         poke32(outLen, zgLen)
     end
     return 0
