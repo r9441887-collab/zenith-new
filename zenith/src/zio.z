@@ -445,13 +445,13 @@ func zGetEnv(name: int) -> int
                 return env + i + nl + 1
             end
         end
-        while i < ln
+        # перепрыгнуть текущую запись до её NUL включительно
+        var done: int = 0
+        while i < ln && done == 0
             if peek8(env + i) == 0
-                i = i + 1
-                i = ln
-            else
-                i = i + 1
+                done = 1
             end
+            i = i + 1
         end
     end
     return 0
