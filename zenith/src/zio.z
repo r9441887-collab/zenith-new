@@ -1,0 +1,407 @@
+# src/zio.z — ОС-примитивы драйвера на чистом .z (без zffi/main.cpp).
+#
+# zffi.cpp подменивал их libc/C++-обёртками; здесь всё то же самое, но
+# вызывается напрямую через extern-мост Zenith (тот же механизм, что уже
+# использует src/_cgfront.z: open/read/write/close). Драйвер — хостовый
+# инструмент, поэтому libc здесь легитимна; артефакты, которые он СОБИРАЕТ,
+# по-прежнему не должны содержать extern-путей («только syscall», часть 21).
+#
+# Семантика ошибок повторяет zffi.cpp: всё, что не удалось, кладётся в
+# zioErr (указатель на NUL-терминированный буфер) и возвращается 1.
+
+# ---- libc (только хостовый драйвер) ----
+extern func open(path: int, flags: int, mode: int) -> int
+extern func read(fd: int, buf: int, n: int) -> int
+extern func write(fd: int, buf: int, n: int) -> int
+extern func close(fd: int) -> int
+extern func stat(path: int, buf: int) -> int
+extern func mkdir(path: int, mode: int) -> int
+extern func unlink(path: int) -> int
+extern func rmdir(path: int) -> int
+extern func opendir(path: int) -> int
+extern func readdir(dir: int) -> int
+extern func closedir(dir: int) -> int
+extern func getenv(name: int) -> int
+extern func getcwd(buf: int, n: int) -> int
+extern func readlink(path: int, buf: int, n: int) -> int
+extern func usleep(us: int) -> int
+
+# слот ошибки: zffi.cpp держал std::string gErr, здесь — 512-байтовый буфер
+var zioErrBuf: [512]int
+var zioErrN: int = 0
+
+func zioErr() -> int
+    return &zioErrBuf
+end
+
+func zioErrSetLit(lit: int)
+    var dst: int = &zioErrBuf
+    var i: int = 0
+    while i < 511
+        var c: int = peek8(lit + i)
+        poke8(dst + i, c)
+        if c == 0
+            zioErrN = i
+            return
+        end
+        i = i + 1
+    end
+    poke8(dst + 511, 0)
+    zioErrN = 511
+end
+
+# скопировать кусок в слот ошибки (для сообщений с именем файла)
+func zioErrSetSlice(p: int, n: int)
+    var dst: int = &zioErrBuf
+    if n > 511
+        n = 511
+    end
+    var i: int = 0
+    while i < n
+        poke8(dst + i, peek8(p + i))
+        i = i + 1
+    end
+    poke8(dst + n, 0)
+    zioErrN = n
+end
+
+# длина NUL-терминированной строки
+func zLen(p: int) -> int
+    var i: int = 0
+    while peek8(p + i) != 0
+        i = i + 1
+    end
+    return i
+end
+
+# ---- байтовый буфер с ростом (realloc; см. примечание cg_emit.z про free) ----
+extern func realloc(p: int, n: int) -> int
+
+var zgBuf: int = 0
+var zgCap: int = 0
+var zgLen: int = 0
+
+func zgReset()
+    zgLen = 0
+end
+
+func zgEnsure(n: int)
+    if zgCap >= n
+        return
+    end
+    var cap: int = 65536
+    while cap < n
+        cap = cap * 2
+    end
+    zgBuf = realloc(zgBuf, cap)
+    zgCap = cap
+end
+
+func zgAddByte(c: int)
+    zgEnsure(zgLen + 1)
+    poke8(zgBuf + zgLen, c)
+    zgLen = zgLen + 1
+end
+
+func zgAddSlice(p: int, n: int)
+    zgEnsure(zgLen + n)
+    var i: int = 0
+    while i < n
+        poke8(zgBuf + zgLen + i, peek8(p + i))
+        i = i + 1
+    end
+    zgLen = zgLen + n
+end
+
+func zgAddLit(lit: int)
+    zgAddSlice(lit, zLen(lit))
+end
+
+# NUL-терминированная копия текущего содержимого (парсеру нужен ноль на конце)
+func zgFinish() -> int
+    zgEnsure(zgLen + 1)
+    poke8(zgBuf + zgLen, 0)
+    return zgBuf
+end
+
+# ---- файлы ----
+
+# прочитать файл целиком: (ptr, len); при ошибке ptr=0 и zioErr заполнен.
+# BOM, как в readFileInto (zffi.cpp:63-75), срезается.
+func zReadFile(path: int, outLen: int) -> int
+    poke32(outLen, 0)
+    var fd: int = open(path, 0, 0)
+    if fd < 0
+        zioErrSetLit("cannot open file '")
+        zioErrSetSlice(path, zLen(path))
+        var dst: int = &zioErrBuf + zioErrN
+        poke8(dst, 39)
+        poke8(dst + 1, 0)
+        return 0
+    end
+    var cap: int = 65536
+    var buf: int = realloc(0, cap)
+    var tot: int = 0
+    var n: int = read(fd, buf, cap)
+    while n > 0
+        tot = tot + n
+        if tot + 4096 > cap
+            cap = cap * 2
+            buf = realloc(buf, cap)
+        end
+        n = read(fd, buf + tot, cap - tot)
+    end
+    close(fd)
+    var len: int = tot
+    if len >= 3
+        if peek8(buf) == 239
+            if peek8(buf + 1) == 187
+                if peek8(buf + 2) == 191
+                    # UTF-8 BOM: сдвиг тела на 3 байта
+                    var i: int = 0
+                    while i < len - 3
+                        poke8(buf + i, peek8(buf + 3 + i))
+                        i = i + 1
+                    end
+                    len = len - 3
+                end
+            end
+        end
+    end
+    poke32(outLen, len)
+    return buf
+end
+
+# тихий вариант (без ошибок) — для проб существования/чтения
+func zReadFileQuiet(path: int, outLen: int) -> int
+    var fd: int = open(path, 0, 0)
+    if fd < 0
+        var e: int = realloc(0, 4)
+        poke8(e, 0)
+        poke32(outLen, 0)
+        return e
+    end
+    var cap: int = 65536
+    var buf: int = realloc(0, cap)
+    var tot: int = 0
+    var n: int = read(fd, buf, cap)
+    while n > 0
+        tot = tot + n
+        if tot + 4096 > cap
+            cap = cap * 2
+            buf = realloc(buf, cap)
+        end
+        n = read(fd, buf + tot, cap - tot)
+    end
+    close(fd)
+    poke32(outLen, tot)
+    return buf
+end
+
+# записать (path, ptr, n) целиком; 0 — успех, 1 — ошибка
+func zWriteFile(path: int, buf: int, n: int) -> int
+    var fd: int = open(path, 577, 493)
+    if fd < 0
+        return 1
+    end
+    var off: int = 0
+    while off < n
+        var w: int = write(fd, buf + off, n - off)
+        if w <= 0
+            close(fd)
+            return 1
+        end
+        off = off + w
+    end
+    close(fd)
+    return 0
+end
+
+# общий буфер под struct stat (x86-64 glibc: st_mtime по смещению 88).
+# free — это БИЛДИН кодогена (codegen.cpp:3076), звать его из .z нельзя,
+# поэтому буфер живёт всю жизнь процесса (драйвер одноразовый).
+var zioStatBuf: int = 0
+
+func zioStat() -> int
+    if zioStatBuf == 0
+        zioStatBuf = realloc(0, 256)
+    end
+    return zioStatBuf
+end
+
+# существует ли путь (любой тип): stat == 0
+func zExists(path: int) -> int
+    if stat(path, zioStat()) == 0
+        return 1
+    end
+    return 0
+end
+
+# mtime как zffi_mtime: unix-секунды из st_mtime; -1 при ошибке
+func zMTime(path: int) -> int
+    if stat(path, zioStat()) != 0
+        return 0 - 1
+    end
+    var buf: int = zioStat()
+    var lo: int = peek32(buf + 88)
+    var hi: int = peek32(buf + 92)
+    return hi * 4294967296 + lo
+end
+
+func zMkdir(path: int) -> int
+    if mkdir(path, 493) != 0
+        return 1
+    end
+    return 0
+end
+
+func zRemove(path: int) -> int
+    if unlink(path) != 0
+        return 1
+    end
+    return 0
+end
+
+func zRmdirIfEmpty(path: int) -> int
+    if rmdir(path) != 0
+        return 1
+    end
+    return 0
+end
+
+# печать строки по РАНТАЙМ-указателю: `print` в .z печатает число, а литерал
+# — строку, поэтому гоняем байты сами (это и была семантика zffi_out =
+# std::cout << string; main.z и держал zffi_out, а не print)
+func zOut(s: int)
+    var n: int = zLen(s)
+    var off: int = 0
+    while off < n
+        var w: int = write(1, s + off, n - off)
+        if w <= 0
+            off = n
+        else
+            off = off + w
+        end
+    end
+end
+
+# печать куска (ptr, n)
+func zOutSlice(p: int, n: int)
+    var off: int = 0
+    while off < n
+        var w: int = write(1, p + off, n - off)
+        if w <= 0
+            off = n
+        else
+            off = off + w
+        end
+    end
+end
+
+# текущий рабочий каталог в (buf, cap); -1 при ошибке
+func zCwd(buf: int, cap: int) -> int
+    if getcwd(buf, cap) == 0
+        return 0 - 1
+    end
+    return 0
+end
+
+# каталог самого бинарника через /proc/self/exe; длина или 0
+func zExeDir(buf: int, cap: int) -> int
+    var n: int = readlink("/proc/self/exe", buf, cap - 1)
+    if n <= 0
+        return 0
+    end
+    var i: int = n
+    while i > 0
+        if peek8(buf + i - 1) == 47
+            poke8(buf + i, 0)
+            return i
+        end
+        i = i - 1
+    end
+    poke8(buf + n, 0)
+    return n
+end
+
+func zGetEnv(name: int) -> int
+    return getenv(name)
+end
+
+func zSleepMs(ms: int)
+    usleep(ms * 1000)
+end
+
+# собрать в `out` (массив указателей, cap мест) имена *.z в каталоге dir;
+# возвращает количество. struct dirent (glibc/x86-64): d_name по смещению 19.
+func zListZ(dir: int, out: int, max: int) -> int
+    var d: int = opendir(dir)
+    if d == 0
+        return 0
+    end
+    var n: int = 0
+    var ent: int = readdir(d)
+    while ent != 0
+        if n >= max
+            break
+        end
+        var nm: int = ent + 19
+        var l: int = zLen(nm)
+        if l > 2
+            if peek8(nm + l - 1) == 122
+                if peek8(nm + l - 2) == 46
+                    # копия имени в свежий буфер — dirent живёт только до
+                    # следующего readdir
+                    var cp: int = realloc(0, l + 1)
+                    var i: int = 0
+                    while i < l
+                        poke8(cp + i, peek8(nm + i))
+                        i = i + 1
+                    end
+                    poke8(cp + l, 0)
+                    poke32(out + n * 8, cp)
+                    n = n + 1
+                end
+            end
+        end
+        ent = readdir(d)
+    end
+    closedir(d)
+    # zffi_listZ сортирует имена (std::sort, zffi.cpp:534) — порядок важен
+    # для детерминированного вывода команды `build`
+    var i: int = 0
+    while i < n
+        var j: int = 0
+        while j + 1 < n
+            if zpStrGt(peek32(out + j * 8), peek32(out + (j + 1) * 8)) == 1
+                var a: int = peek32(out + j * 8)
+                var b: int = peek32(out + (j + 1) * 8)
+                poke32(out + j * 8, b)
+                poke32(out + (j + 1) * 8, a)
+            end
+            j = j + 1
+        end
+        i = i + 1
+    end
+    return n
+end
+
+# сравнение NUL-терминированных строк (1 = a > b) — для сортировки zListZ
+func zpStrGt(a: int, b: int) -> int
+    var i: int = 0
+    while 1
+        var ca: int = peek8(a + i)
+        var cb: int = peek8(b + i)
+        if ca > cb
+            return 1
+        end
+        if ca < cb
+            return 0
+        end
+        if ca == 0
+            return 0
+        end
+        i = i + 1
+    end
+    return 0
+end

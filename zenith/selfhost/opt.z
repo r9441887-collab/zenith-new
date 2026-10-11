@@ -154,8 +154,8 @@ end
 func oFdFind(n: int, a: int, b: int) -> int
     var i: int = 0
     while i < n
-        if azStrEq(peek32(gTbFdK + i * 24), a) == 1
-            if azStrEq(peek32(gTbFdK + i * 24 + 4), b) == 1
+        if azStrEq(peek32(gPFdK + i * 24), a) == 1
+            if azStrEq(peek32(gPFdK + i * 24 + 4), b) == 1
                 return i
             end
         end
@@ -173,12 +173,13 @@ func oFdAdd(n: int, a: int, b: int) -> int
         gOFull = 1
         return -1
     end
-    poke32(gTbFdK + n * 24, a)
-    poke32(gTbFdK + n * 24 + 4, b)
+    poke32(gPFdK + n * 24, a)
+    poke32(gPFdK + n * 24 + 4, b)
     return n
 end
 
 func oTabReset()
+    oTbBind()
     gORm = 0
     gOSr = 0
     gOProp = 0
@@ -800,16 +801,16 @@ func oKindOf(e: int)
         return
     end
     if t == N_IDENT
-        var s: int = oRecFind(gTbLocK, gNLocK, 8192, azGet(e, 0))
+        var s: int = oRecFind(gPLocK, gNLocK, 8192, azGet(e, 0))
         if s >= 0
-            gOK0 = peek32(gTbLocK + s * 24 + 4)
-            gOK1 = peek32(gTbLocK + s * 24 + 8)
+            gOK0 = peek32(gPLocK + s * 24 + 4)
+            gOK1 = peek32(gPLocK + s * 24 + 8)
             return
         end
-        s = oRecFind(gTbGlK, gNGlK, 4096, azGet(e, 0))
+        s = oRecFind(gPGlK, gNGlK, 4096, azGet(e, 0))
         if s >= 0
-            gOK0 = peek32(gTbGlK + s * 24 + 4)
-            gOK1 = peek32(gTbGlK + s * 24 + 8)
+            gOK0 = peek32(gPGlK + s * 24 + 4)
+            gOK1 = peek32(gPGlK + s * 24 + 8)
             return
         end
         return
@@ -867,14 +868,14 @@ func oKindOf(e: int)
         var obj: int = azGet(e, 0)
         if azTag(obj) == N_IDENT
             var nm: int = azGet(obj, 0)
-            var s2: int = oRecFind(gTbLocK, gNLocK, 8192, nm)
+            var s2: int = oRecFind(gPLocK, gNLocK, 8192, nm)
             if s2 < 0
-                s2 = oRecFind(gTbGlK, gNGlK, 4096, nm)
+                s2 = oRecFind(gPGlK, gNGlK, 4096, nm)
                 if s2 >= 0
-                    if peek32(gTbGlK + s2 * 24 + 4) == TK_STRUCT
-                        var f: int = oFdFind(gNFdK, peek32(gTbGlK + s2 * 24 + 8), azGet(e, 1))
+                    if peek32(gPGlK + s2 * 24 + 4) == TK_STRUCT
+                        var f: int = oFdFind(gNFdK, peek32(gPGlK + s2 * 24 + 8), azGet(e, 1))
                         if f >= 0
-                            gOK0 = peek32(gTbFdK + f * 24 + 8)
+                            gOK0 = peek32(gPFdK + f * 24 + 8)
                             gOK1 = 0
                         end
                         return
@@ -882,10 +883,10 @@ func oKindOf(e: int)
                 end
                 return
             end
-            if peek32(gTbLocK + s2 * 24 + 4) == TK_STRUCT
-                var f2: int = oFdFind(gNFdK, peek32(gTbLocK + s2 * 24 + 8), azGet(e, 1))
+            if peek32(gPLocK + s2 * 24 + 4) == TK_STRUCT
+                var f2: int = oFdFind(gNFdK, peek32(gPLocK + s2 * 24 + 8), azGet(e, 1))
                 if f2 >= 0
-                    gOK0 = peek32(gTbFdK + f2 * 24 + 8)
+                    gOK0 = peek32(gPFdK + f2 * 24 + 8)
                     gOK1 = 0
                 end
             end
@@ -894,10 +895,10 @@ func oKindOf(e: int)
         return
     end
     if t == N_CALL
-        var s3: int = oRecFind(gTbFrK, gNFrK, 8192, azGet(e, 0))
+        var s3: int = oRecFind(gPFrK, gNFrK, 8192, azGet(e, 0))
         if s3 >= 0
-            gOK0 = peek32(gTbFrK + s3 * 24 + 4)
-            gOK1 = peek32(gTbFrK + s3 * 24 + 8)
+            gOK0 = peek32(gPFrK + s3 * 24 + 4)
+            gOK1 = peek32(gPFrK + s3 * 24 + 8)
             return
         end
         return
@@ -943,13 +944,13 @@ func oCollectLocKBlock(s: int, n: int)
                     end
                 end
             end
-            var li: int = oRecAdd(gTbLocK, gNLocK, 8192, azGet(sid, 0))
+            var li: int = oRecAdd(gPLocK, gNLocK, 8192, azGet(sid, 0))
             if li >= 0
                 if li == gNLocK
                     gNLocK = gNLocK + 1
                 end
-                poke32(gTbLocK + li * 24 + 4, vk0)
-                poke32(gTbLocK + li * 24 + 8, vk1)
+                poke32(gPLocK + li * 24 + 4, vk0)
+                poke32(gPLocK + li * 24 + 8, vk1)
             end
         end
         if t == N_IF
@@ -964,14 +965,14 @@ func oCollectLocKBlock(s: int, n: int)
                 else
                     if t == N_FOR
                         oCollectLocKBlock(azGet(sid, 4), azGet(sid, 5))
-                        if oSetHas(gTbLocK, gNLocK, azGet(sid, 0)) == 0
-                            var fi: int = oRecAdd(gTbLocK, gNLocK, 8192, azGet(sid, 0))
+                        if oSetHas(gPLocK, gNLocK, azGet(sid, 0)) == 0
+                            var fi: int = oRecAdd(gPLocK, gNLocK, 8192, azGet(sid, 0))
                             if fi >= 0
                                 if fi == gNLocK
                                     gNLocK = gNLocK + 1
                                 end
-                                poke32(gTbLocK + fi * 24 + 4, 0)
-                                poke32(gTbLocK + fi * 24 + 8, 0)
+                                poke32(gPLocK + fi * 24 + 4, 0)
+                                poke32(gPLocK + fi * 24 + 8, 0)
                             end
                         end
                     else
@@ -1000,13 +1001,13 @@ func oCollectLocalKinds(fn: int)
     var i: int = 0
     while i + 7 <= pl
         var key: int = peek32(gSideBase + (ps + i) * 4)
-        var pi: int = oRecAdd(gTbLocK, gNLocK, 8192, key)
+        var pi: int = oRecAdd(gPLocK, gNLocK, 8192, key)
         if pi >= 0
             if pi == gNLocK
                 gNLocK = gNLocK + 1
             end
-            poke32(gTbLocK + pi * 24 + 4, peek32(gSideBase + (ps + i + 1) * 4))
-            poke32(gTbLocK + pi * 24 + 8, peek32(gSideBase + (ps + i + 2) * 4))
+            poke32(gPLocK + pi * 24 + 4, peek32(gSideBase + (ps + i + 1) * 4))
+            poke32(gPLocK + pi * 24 + 8, peek32(gSideBase + (ps + i + 2) * 4))
         end
         i = i + 7
     end
@@ -1509,14 +1510,14 @@ var gOSc: [458752]int
 var gOSp: int = 0
 
 func oKnownFind(name: int) -> int
-    return oRecFind(gTbKnown, gNKnown, 8192, name)
+    return oRecFind(gPKnown, gNKnown, 8192, name)
 end
 
 # known[name] = {...} (полная запись)
 func oKnownSet(name: int, isC: int, lo: int, hi: int, isA: int, al: int)
     var k: int = oKnownFind(name)
     if k < 0
-        k = oRecAdd(gTbKnown, gNKnown, 8192, name)
+        k = oRecAdd(gPKnown, gNKnown, 8192, name)
         if k < 0
             return
         end
@@ -1524,18 +1525,18 @@ func oKnownSet(name: int, isC: int, lo: int, hi: int, isA: int, al: int)
             gNKnown = gNKnown + 1
         end
     end
-    poke32(gTbKnown + k * 24 + 4, isC)
-    poke32(gTbKnown + k * 24 + 8, lo)
-    poke32(gTbKnown + k * 24 + 12, hi)
-    poke32(gTbKnown + k * 24 + 16, isA)
-    poke32(gTbKnown + k * 24 + 20, al)
+    poke32(gPKnown + k * 24 + 4, isC)
+    poke32(gPKnown + k * 24 + 8, lo)
+    poke32(gPKnown + k * 24 + 12, hi)
+    poke32(gPKnown + k * 24 + 16, isA)
+    poke32(gPKnown + k * 24 + 20, al)
 end
 
 # known.erase(name) — только запись с этим ключом (без алиасов)
 func oKnownErase(name: int)
     var k: int = oKnownFind(name)
     if k >= 0
-        poke32(gTbKnown + k * 24, 0)
+        poke32(gPKnown + k * 24, 0)
     end
 end
 
@@ -1543,14 +1544,14 @@ end
 func oKillName(name: int)
     var i: int = 0
     while i < gNKnown
-        var key: int = peek32(gTbKnown + i * 24)
+        var key: int = peek32(gPKnown + i * 24)
         if key != 0
             if azStrEq(key, name) == 1
-                poke32(gTbKnown + i * 24, 0)
+                poke32(gPKnown + i * 24, 0)
             else
-                if peek32(gTbKnown + i * 24 + 16) == 1
-                    if azStrEq(peek32(gTbKnown + i * 24 + 20), name) == 1
-                        poke32(gTbKnown + i * 24, 0)
+                if peek32(gPKnown + i * 24 + 16) == 1
+                    if azStrEq(peek32(gPKnown + i * 24 + 20), name) == 1
+                        poke32(gPKnown + i * 24, 0)
                     end
                 end
             end
@@ -2173,26 +2174,26 @@ func oSimplifyExprs()
                 end
             end
         end
-        var li: int = oRecAdd(gTbGlK, gNGlK, 4096, azGet(g, 0))
+        var li: int = oRecAdd(gPGlK, gNGlK, 4096, azGet(g, 0))
         if li >= 0
             if li == gNGlK
                 gNGlK = gNGlK + 1
             end
-            poke32(gTbGlK + li * 24 + 4, vk0)
-            poke32(gTbGlK + li * 24 + 8, vk1)
+            poke32(gPGlK + li * 24 + 4, vk0)
+            poke32(gPGlK + li * 24 + 8, vk1)
         end
         i = i + 1
     end
     i = 0
     while i < gFuncN
         var fn: int = gFuncIds[i]
-        var li2: int = oRecAdd(gTbFrK, gNFrK, 8192, azGet(fn, 0))
+        var li2: int = oRecAdd(gPFrK, gNFrK, 8192, azGet(fn, 0))
         if li2 >= 0
             if li2 == gNFrK
                 gNFrK = gNFrK + 1
             end
-            poke32(gTbFrK + li2 * 24 + 4, azGet(fn, 3))
-            poke32(gTbFrK + li2 * 24 + 8, azGet(fn, 4))
+            poke32(gPFrK + li2 * 24 + 4, azGet(fn, 3))
+            poke32(gPFrK + li2 * 24 + 8, azGet(fn, 4))
         end
         i = i + 1
     end
@@ -2209,7 +2210,7 @@ func oSimplifyExprs()
                 if fi == gNFdK
                     gNFdK = gNFdK + 1
                 end
-                poke32(gTbFdK + fi * 24 + 8, peek32(gSideBase + (fs + j + 1) * 4))
+                poke32(gPFdK + fi * 24 + 8, peek32(gSideBase + (fs + j + 1) * 4))
             end
             j = j + 7
         end
@@ -2241,7 +2242,7 @@ func oCollLoc(s: int, n: int)
         var sid: int = peek32(gSideBase + (s + i) * 4)
         var t: int = azTag(sid)
         if t == N_VARDECL
-            var li: int = oRecAdd(gTbLocals, gNLocals, 8192, azGet(sid, 0))
+            var li: int = oRecAdd(gPLocals, gNLocals, 8192, azGet(sid, 0))
             if li >= 0
                 if li == gNLocals
                     gNLocals = gNLocals + 1
@@ -2287,14 +2288,14 @@ func oCollAsnInto(s: int, n: int, t: int)
         var tg: int = azTag(sid)
         if tg == N_ASSIGN
             if t == 1
-                var li: int = oRecAdd(gTbAsn, gNAsn, 4096, azGet(sid, 0))
+                var li: int = oRecAdd(gPAsn, gNAsn, 4096, azGet(sid, 0))
                 if li >= 0
                     if li == gNAsn
                         gNAsn = gNAsn + 1
                     end
                 end
             else
-                var li2: int = oRecAdd(gTbTmp, gNTmp, 8192, azGet(sid, 0))
+                var li2: int = oRecAdd(gPTmp, gNTmp, 8192, azGet(sid, 0))
                 if li2 >= 0
                     if li2 == gNTmp
                         gNTmp = gNTmp + 1
@@ -2338,7 +2339,7 @@ func oCollAddrE(e: int)
     end
     var t: int = azTag(e)
     if t == N_ADDROF
-        var li: int = oRecAdd(gTbAddr, gNAddr, 4096, azGet(e, 0))
+        var li: int = oRecAdd(gPAddr, gNAddr, 4096, azGet(e, 0))
         if li >= 0
             if li == gNAddr
                 gNAddr = gNAddr + 1
@@ -2455,17 +2456,17 @@ func oPE(sa: int)
     if azTag(e) == N_IDENT
         var k: int = oKnownFind(azGet(e, 0))
         if k >= 0
-            if peek32(gTbKnown + k * 24 + 4) == 1
-                var lo: int = peek32(gTbKnown + k * 24 + 8)
-                var hi: int = peek32(gTbKnown + k * 24 + 12)
+            if peek32(gPKnown + k * 24 + 4) == 1
+                var lo: int = peek32(gPKnown + k * 24 + 8)
+                var hi: int = peek32(gPKnown + k * 24 + 12)
                 poke32(sa, oMakeNum((hi << 32) | lo))
                 gORm = gORm + 1
                 gOProp = gOProp + 1
                 return
             end
-            if peek32(gTbKnown + k * 24 + 16) == 1
+            if peek32(gPKnown + k * 24 + 16) == 1
                 var nid: int = azNew(N_IDENT, 0)
-                azSet(nid, 0, peek32(gTbKnown + k * 24 + 20))
+                azSet(nid, 0, peek32(gPKnown + k * 24 + 20))
                 poke32(sa, nid)
                 gORm = gORm + 1
                 gOProp = gOProp + 1
@@ -2516,7 +2517,7 @@ func oKillAsnBlock(s: int, n: int)
     oCollAsnInto(s, n, 2)
     var i: int = 0
     while i < gNTmp
-        var key: int = peek32(gTbTmp + i * 24)
+        var key: int = peek32(gPTmp + i * 24)
         if key != 0
             oKillName(key)
         end
@@ -2532,23 +2533,23 @@ func oPStmt(sid: int)
         var prev: int = oKnownFind(name)
         if gOSp < OSC_CAP
             var base: int = gOSp * 7
-            poke32(gOSc + base * 4, name)
+            poke32(gPOSc + base * 4, name)
             if prev >= 0
-                poke32(gOSc + base * 4 + 4, 1)
-                poke32(gOSc + base * 4 + 8, peek32(gTbKnown + prev * 24 + 4))
-                poke32(gOSc + base * 4 + 12, peek32(gTbKnown + prev * 24 + 8))
-                poke32(gOSc + base * 4 + 16, peek32(gTbKnown + prev * 24 + 12))
-                poke32(gOSc + base * 4 + 20, peek32(gTbKnown + prev * 24 + 16))
-                poke32(gOSc + base * 4 + 24, peek32(gTbKnown + prev * 24 + 20))
+                poke32(gPOSc + base * 4 + 4, 1)
+                poke32(gPOSc + base * 4 + 8, peek32(gPKnown + prev * 24 + 4))
+                poke32(gPOSc + base * 4 + 12, peek32(gPKnown + prev * 24 + 8))
+                poke32(gPOSc + base * 4 + 16, peek32(gPKnown + prev * 24 + 12))
+                poke32(gPOSc + base * 4 + 20, peek32(gPKnown + prev * 24 + 16))
+                poke32(gPOSc + base * 4 + 24, peek32(gPKnown + prev * 24 + 20))
             else
-                poke32(gOSc + base * 4 + 4, 0)
+                poke32(gPOSc + base * 4 + 4, 0)
             end
             gOSp = gOSp + 1
         else
             gOFull = 1
         end
         oPE(a + 28)
-        if oSetHas(gTbAddr, gNAddr, name) == 1
+        if oSetHas(gPAddr, gNAddr, name) == 1
             oKillName(name)
             return
         end
@@ -2572,12 +2573,12 @@ func oPStmt(sid: int)
         if init2 != 0
             if azTag(init2) == N_IDENT
                 var src: int = azGet(init2, 0)
-                if oSetHas(gTbLocals, gNLocals, src) == 1
-                    if oSetHas(gTbAsn, gNAsn, src) == 0
-                        if oSetHas(gTbAddr, gNAddr, src) == 0
+                if oSetHas(gPLocals, gNLocals, src) == 1
+                    if oSetHas(gPAsn, gNAsn, src) == 0
+                        if oSetHas(gPAddr, gNAddr, src) == 0
                             var sk: int = oKnownFind(src)
                             if sk >= 0
-                                oKnownSet(name, peek32(gTbKnown + sk * 24 + 4), peek32(gTbKnown + sk * 24 + 8), peek32(gTbKnown + sk * 24 + 12), peek32(gTbKnown + sk * 24 + 16), peek32(gTbKnown + sk * 24 + 20))
+                                oKnownSet(name, peek32(gPKnown + sk * 24 + 4), peek32(gPKnown + sk * 24 + 8), peek32(gPKnown + sk * 24 + 12), peek32(gPKnown + sk * 24 + 16), peek32(gPKnown + sk * 24 + 20))
                             else
                                 oKnownSet(name, 0, 0, 0, 1, src)
                             end
@@ -2662,9 +2663,9 @@ func oPS(sa: int, la: int)
     var j: int = mark
     while j < gOSp
         var base: int = j * 7
-        var name: int = peek32(gOSc + base * 4)
-        if peek32(gOSc + base * 4 + 4) == 1
-            oKnownSet(name, peek32(gOSc + base * 4 + 8), peek32(gOSc + base * 4 + 12), peek32(gOSc + base * 4 + 16), peek32(gOSc + base * 4 + 20), peek32(gOSc + base * 4 + 24))
+        var name: int = peek32(gPOSc + base * 4)
+        if peek32(gPOSc + base * 4 + 4) == 1
+            oKnownSet(name, peek32(gPOSc + base * 4 + 8), peek32(gPOSc + base * 4 + 12), peek32(gPOSc + base * 4 + 16), peek32(gPOSc + base * 4 + 20), peek32(gPOSc + base * 4 + 24))
         else
             oKnownErase(name)
         end
@@ -2688,7 +2689,7 @@ func oPropagateLocals()
             var pl: int = azGet(fn, 2)
             var j: int = 0
             while j + 7 <= pl
-                var li: int = oRecAdd(gTbLocals, gNLocals, 8192, peek32(gSideBase + (ps + j) * 4))
+                var li: int = oRecAdd(gPLocals, gNLocals, 8192, peek32(gSideBase + (ps + j) * 4))
                 if li >= 0
                     if li == gNLocals
                         gNLocals = gNLocals + 1
@@ -3602,14 +3603,14 @@ end
 
 func oReadAdd(name: int, sel: int)
     if sel == 0
-        var li: int = oRecAdd(gTbGlRd, gNGlRd, 4096, name)
+        var li: int = oRecAdd(gPGlRd, gNGlRd, 4096, name)
         if li >= 0
             if li == gNGlRd
                 gNGlRd = gNGlRd + 1
             end
         end
     else
-        var li2: int = oRecAdd(gTbLocRd, gNLocRd, 8192, name)
+        var li2: int = oRecAdd(gPLocRd, gNLocRd, 8192, name)
         if li2 >= 0
             if li2 == gNLocRd
                 gNLocRd = gNLocRd + 1
@@ -3846,7 +3847,7 @@ func oDeadStoreElimination()
     gNGlSet = 0
     var i: int = 0
     while i < gGlobalN
-        var li: int = oRecAdd(gTbGlSet, gNGlSet, 4096, azGet(gGlobalIds[i], 0))
+        var li: int = oRecAdd(gPGlSet, gNGlSet, 4096, azGet(gGlobalIds[i], 0))
         if li >= 0
             if li == gNGlSet
                 gNGlSet = gNGlSet + 1
@@ -4052,7 +4053,7 @@ func oTryInline(sa: int) -> int
     end
     var t: int = azTag(e)
     if t == N_CALL
-        var ti: int = oRecFind(gTbTiny, gNTiny, 4096, azGet(e, 0))
+        var ti: int = oRecFind(gPTiny, gNTiny, 4096, azGet(e, 0))
         if ti >= 0
             # виртуальный вызов не инлайнится (f4 — всегда 0 на z-пути)
             if azGet(e, 4) == 0
@@ -4072,7 +4073,7 @@ func oTryInline(sa: int) -> int
                     end
                 end
                 if safe == 1
-                    if oSubstituteTiny(sa, e, peek32(gTbTiny + ti * 24 + 4)) == 1
+                    if oSubstituteTiny(sa, e, peek32(gPTiny + ti * 24 + 4)) == 1
                         gORm = gORm + 1
                         oTryInline(sa)
                     end
@@ -4261,12 +4262,12 @@ func oInlineTinyFunctions()
                     if azTag(retSid) == N_RETURN
                         if azGet(retSid, 0) != 0
                             if oScanSelf(azGet(retSid, 0), azGet(fn, 0)) == 0
-                                var li: int = oRecAdd(gTbTiny, gNTiny, 4096, azGet(fn, 0))
+                                var li: int = oRecAdd(gPTiny, gNTiny, 4096, azGet(fn, 0))
                                 if li >= 0
                                     if li == gNTiny
                                         gNTiny = gNTiny + 1
                                     end
-                                    poke32(gTbTiny + li * 24 + 4, fn)
+                                    poke32(gPTiny + li * 24 + 4, fn)
                                 end
                             end
                         end
@@ -4295,4 +4296,1105 @@ func oInlineTinyFunctions()
     end
 end
 
-# маркер продолжения (chunk 6: findReachable/DCE + speedReduce + optRun)
+# =====================================================================
+# chunk 6 — хвост optimize(): collectFuncRefs*/collectGlobalRefs*
+# (optimizer.cpp:67-234), findReachable (236-253), DCE-половина
+# optimize() (298-428), speedReduce* (1630-1798) и ТОЧКА ВХОДА oOptRun
+# (аналог Optimizer::optimize, 255-429). Мостов на C++ нет: всё ходит
+# по ZAST через az*, наборы — таблицы gTb* из шапки файла.
+# =====================================================================
+
+# запись в gTb*-таблицу: массив передаётся ПАРАМЕТРОМ (как в oSetHas) —
+# побайтовая адресация гарантирована; сам oSetHas читает те же смещения
+# (peek32(t + i*24)), поэтому формат записи обязан совпадать.
+func oTbPut(t: int, i: int, v: int)
+    poke32(t + i * 24, v)
+end
+
+func oTbPut2(t: int, i: int, v: int)
+    poke32(t + i * 24 + 4, v)
+end
+
+
+# сырые адреса таблиц (&arr-идиом cg_zast.z): массив как аргумент или
+# операнд падает в сегфолт — адреса связываются один раз в oTbBind
+var gPAddr: int = 0
+var gPAsn: int = 0
+var gPExtn: int = 0
+var gPFdK: int = 0
+var gPFnUser: int = 0
+var gPORef: int = 0
+var gPOSc: int = 0
+var gPFrK: int = 0
+var gPGlK: int = 0
+var gPGlRd: int = 0
+var gPGlSet: int = 0
+var gPGlUsed: int = 0
+var gPKnown: int = 0
+var gPLocals: int = 0
+var gPLocK: int = 0
+var gPLocRd: int = 0
+var gPReach: int = 0
+var gPTiny: int = 0
+var gPTmp: int = 0
+
+func oTbBind()
+    gPAddr = &gTbAddr
+    gPAsn = &gTbAsn
+    gPORef = &gORef
+    gPOSc = &gOSc
+    gPExtn = &gTbExtn
+    gPFdK = &gTbFdK
+    gPFnUser = &gTbFnUser
+    gPFrK = &gTbFrK
+    gPGlK = &gTbGlK
+    gPGlRd = &gTbGlRd
+    gPGlSet = &gTbGlSet
+    gPGlUsed = &gTbGlUsed
+    gPKnown = &gTbKnown
+    gPLocals = &gTbLocals
+    gPLocK = &gTbLocK
+    gPLocRd = &gTbLocRd
+    gPReach = &gTbReach
+    gPTiny = &gTbTiny
+    gPTmp = &gTbTmp
+end
+
+# ---- локальный ref-сбор одного обхода (имена вызовов/идентов) ----
+# stride как у gTb* (6 слов), чтобы пользоваться oSetHas
+var gORef: [18432]int
+var gORefN: int = 0
+
+func oRefReset()
+    gORefN = 0
+end
+
+func oRefAdd(name: int)
+    if oSetHas(gPORef, gORefN, name) == 1
+        return
+    end
+    if gORefN < 2048
+        poke32(gPORef + gORefN * 24, name)
+        gORefN = gORefN + 1
+    end
+end
+
+# ---- isUserFunc / isGlobal (C++ строят их хеш-сетями; здесь линейные) ----
+
+# заполнить gTbFnUser (v0 = funcId) из gFuncIds, кроме extern
+func oFnUserBuild()
+    oTbBind()
+    gNFnUser = 0
+    var i: int = 0
+    while i < gFuncN
+        var fn: int = gFuncIds[i]
+        if azGet(fn, 11) == 0
+            if gNFnUser < 8192
+                poke32(gPFnUser + gNFnUser * 24, azGet(fn, 0))
+                poke32(gPFnUser + gNFnUser * 24 + 4, fn)
+                gNFnUser = gNFnUser + 1
+            end
+        end
+        i = i + 1
+    end
+end
+
+# funcId не-extern функции или -1
+func oIsUserFuncId(name: int) -> int
+    var i: int = 0
+    while i < gNFnUser
+        if azStrEq(peek32(gPFnUser + i * 24), name) == 1
+            return peek32(gPFnUser + i * 24 + 4)
+        end
+        i = i + 1
+    end
+    return -1
+end
+
+# есть ли функция с таким именем ВООБЩЕ (включая extern) — для N_ADDROF
+func oFuncAny(name: int) -> int
+    var i: int = 0
+    while i < gFuncN
+        if azStrEq(azGet(gFuncIds[i], 0), name) == 1
+            return 1
+        end
+        i = i + 1
+    end
+    return 0
+end
+
+# заполнить gTbGlSet (имена глобалов) из gGlobalIds
+func oGlSetBuild()
+    oTbBind()
+    gNGlSet = 0
+    var i: int = 0
+    while i < gGlobalN
+        if gNGlSet < 4096
+            poke32(gPGlSet + gNGlSet * 24, azGet(gGlobalIds[i], 0))
+            gNGlSet = gNGlSet + 1
+        end
+        i = i + 1
+    end
+end
+
+func oIsGlobal(name: int) -> int
+    if oSetHas(gPGlSet, gNGlSet, name) == 1
+        return 1
+    end
+    return 0
+end
+
+# ---- collectFuncRefsIn* (optimizer.cpp:67-155) ----
+
+func oCollectFuncRefsE(e: int)
+    if e == 0
+        return
+    end
+    var t: int = azTag(e)
+    if t == N_CALL
+        oRefAdd(azGet(e, 0))
+        oCollectFuncRefsE(azGet(e, 1))
+        var as: int = azGet(e, 2)
+        var an: int = azGet(e, 3)
+        var i: int = 0
+        while i < an
+            oCollectFuncRefsE(peek32(gSideBase + (as + i) * 4))
+            i = i + 1
+        end
+        return
+    end
+    if t == N_IDENT
+        var nm: int = azGet(e, 0)
+        if oIsUserFuncId(nm) >= 0
+            oRefAdd(nm)
+        end
+        return
+    end
+    if t == N_BINARY
+        oCollectFuncRefsE(azGet(e, 0))
+        oCollectFuncRefsE(azGet(e, 1))
+        return
+    end
+    if t == N_UNARY
+        oCollectFuncRefsE(azGet(e, 1))
+        return
+    end
+    if t == N_MEMBER
+        oCollectFuncRefsE(azGet(e, 0))
+        return
+    end
+    if t == N_ARRAYACC
+        oCollectFuncRefsE(azGet(e, 0))
+        oCollectFuncRefsE(azGet(e, 1))
+        return
+    end
+    if t == N_DEREF
+        oCollectFuncRefsE(azGet(e, 0))
+        return
+    end
+    if t == N_ADDROF
+        # &var / &func держит цель живой (адрес утекает)
+        if oFuncAny(azGet(e, 0)) == 1
+            oRefAdd(azGet(e, 0))
+        end
+        return
+    end
+end
+
+func oCollectFuncRefsBlock(sa: int, la: int)
+    var i: int = 0
+    while i < la
+        oCollectFuncRefsS(peek32(gSideBase + (sa + i) * 4))
+        i = i + 1
+    end
+end
+
+func oCollectFuncRefsS(sid: int)
+    if sid == 0
+        return
+    end
+    var t: int = azTag(sid)
+    if t == N_VARDECL
+        oCollectFuncRefsE(azGet(sid, 7))
+        return
+    end
+    if t == N_RETURN
+        oCollectFuncRefsE(azGet(sid, 0))
+        return
+    end
+    if t == N_EXPRSTMT
+        oCollectFuncRefsE(azGet(sid, 0))
+        return
+    end
+    if t == N_ASSIGN
+        oCollectFuncRefsE(azGet(sid, 4))
+        oCollectFuncRefsE(azGet(sid, 3))
+        if oIsUserFuncId(azGet(sid, 0)) >= 0
+            oRefAdd(azGet(sid, 0))
+        end
+        return
+    end
+    if t == N_PTRASSIGN
+        oCollectFuncRefsE(azGet(sid, 0))
+        oCollectFuncRefsE(azGet(sid, 1))
+        return
+    end
+    if t == N_IF
+        oCollectFuncRefsE(azGet(sid, 0))
+        oCollectFuncRefsBlock(azGet(sid, 1), azGet(sid, 2))
+        oCollectFuncRefsBlock(azGet(sid, 3), azGet(sid, 4))
+        return
+    end
+    if t == N_WHILE
+        oCollectFuncRefsE(azGet(sid, 0))
+        oCollectFuncRefsBlock(azGet(sid, 1), azGet(sid, 2))
+        return
+    end
+    if t == N_LOOP
+        oCollectFuncRefsBlock(azGet(sid, 0), azGet(sid, 1))
+        return
+    end
+    if t == N_SWITCH
+        oCollectFuncRefsE(azGet(sid, 0))
+        var cs: int = azGet(sid, 1)
+        var cl: int = azGet(sid, 2)
+        var k: int = 0
+        while k + 3 <= cl
+            oCollectFuncRefsE(peek32(gSideBase + (cs + k) * 4))
+            oCollectFuncRefsBlock(peek32(gSideBase + (cs + k + 1) * 4), peek32(gSideBase + (cs + k + 2) * 4))
+            k = k + 3
+        end
+        return
+    end
+    if t == N_FOR
+        oCollectFuncRefsE(azGet(sid, 1))
+        oCollectFuncRefsE(azGet(sid, 2))
+        oCollectFuncRefsE(azGet(sid, 3))
+        oCollectFuncRefsBlock(azGet(sid, 4), azGet(sid, 5))
+        return
+    end
+end
+
+# ---- collectGlobalRefsIn* (optimizer.cpp:157-234) ----
+# отличие от func-версии: N_CALL имя НЕ добавляет (только receiver/args),
+# N_IDENT/N_ADDROF проверяются по глобалам
+
+func oCollectGlobalRefsE(e: int)
+    if e == 0
+        return
+    end
+    var t: int = azTag(e)
+    if t == N_IDENT
+        if oIsGlobal(azGet(e, 0)) == 1
+            oRefAdd(azGet(e, 0))
+        end
+        return
+    end
+    if t == N_CALL
+        oCollectGlobalRefsE(azGet(e, 1))
+        var as: int = azGet(e, 2)
+        var an: int = azGet(e, 3)
+        var i: int = 0
+        while i < an
+            oCollectGlobalRefsE(peek32(gSideBase + (as + i) * 4))
+            i = i + 1
+        end
+        return
+    end
+    if t == N_BINARY
+        oCollectGlobalRefsE(azGet(e, 0))
+        oCollectGlobalRefsE(azGet(e, 1))
+        return
+    end
+    if t == N_UNARY
+        oCollectGlobalRefsE(azGet(e, 1))
+        return
+    end
+    if t == N_MEMBER
+        oCollectGlobalRefsE(azGet(e, 0))
+        return
+    end
+    if t == N_ARRAYACC
+        oCollectGlobalRefsE(azGet(e, 0))
+        oCollectGlobalRefsE(azGet(e, 1))
+        return
+    end
+    if t == N_DEREF
+        oCollectGlobalRefsE(azGet(e, 0))
+        return
+    end
+    if t == N_ADDROF
+        if oIsGlobal(azGet(e, 0)) == 1
+            oRefAdd(azGet(e, 0))
+        end
+        return
+    end
+end
+
+func oCollectGlobalRefsBlock(sa: int, la: int)
+    var i: int = 0
+    while i < la
+        oCollectGlobalRefsS(peek32(gSideBase + (sa + i) * 4))
+        i = i + 1
+    end
+end
+
+func oCollectGlobalRefsS(sid: int)
+    if sid == 0
+        return
+    end
+    var t: int = azTag(sid)
+    if t == N_VARDECL
+        oCollectGlobalRefsE(azGet(sid, 7))
+        return
+    end
+    if t == N_RETURN
+        oCollectGlobalRefsE(azGet(sid, 0))
+        return
+    end
+    if t == N_EXPRSTMT
+        oCollectGlobalRefsE(azGet(sid, 0))
+        return
+    end
+    if t == N_ASSIGN
+        oCollectGlobalRefsE(azGet(sid, 4))
+        oCollectGlobalRefsE(azGet(sid, 3))
+        if oIsGlobal(azGet(sid, 0)) == 1
+            oRefAdd(azGet(sid, 0))
+        end
+        return
+    end
+    if t == N_PTRASSIGN
+        oCollectGlobalRefsE(azGet(sid, 0))
+        oCollectGlobalRefsE(azGet(sid, 1))
+        return
+    end
+    if t == N_IF
+        oCollectGlobalRefsE(azGet(sid, 0))
+        oCollectGlobalRefsBlock(azGet(sid, 1), azGet(sid, 2))
+        oCollectGlobalRefsBlock(azGet(sid, 3), azGet(sid, 4))
+        return
+    end
+    if t == N_WHILE
+        oCollectGlobalRefsE(azGet(sid, 0))
+        oCollectGlobalRefsBlock(azGet(sid, 1), azGet(sid, 2))
+        return
+    end
+    if t == N_LOOP
+        oCollectGlobalRefsBlock(azGet(sid, 0), azGet(sid, 1))
+        return
+    end
+    if t == N_SWITCH
+        oCollectGlobalRefsE(azGet(sid, 0))
+        var cs: int = azGet(sid, 1)
+        var cl: int = azGet(sid, 2)
+        var k: int = 0
+        while k + 3 <= cl
+            oCollectGlobalRefsE(peek32(gSideBase + (cs + k) * 4))
+            oCollectGlobalRefsBlock(peek32(gSideBase + (cs + k + 1) * 4), peek32(gSideBase + (cs + k + 2) * 4))
+            k = k + 3
+        end
+        return
+    end
+    if t == N_FOR
+        oCollectGlobalRefsE(azGet(sid, 1))
+        oCollectGlobalRefsE(azGet(sid, 2))
+        oCollectGlobalRefsE(azGet(sid, 3))
+        oCollectGlobalRefsBlock(azGet(sid, 4), azGet(sid, 5))
+        return
+    end
+end
+
+# ---- findReachable (optimizer.cpp:236-253) ----
+
+func oFindReachable(name: int)
+    if oSetHas(gPReach, gNReach, name) == 1
+        return
+    end
+    var fid: int = oIsUserFuncId(name)
+    if fid < 0
+        return
+    end
+    if gNReach < 8192
+        poke32(gPReach + gNReach * 24, name)
+        gNReach = gNReach + 1
+    end
+    if azGet(fid, 11) != 0
+        return
+    end
+    oRefReset()
+    oCollectFuncRefsBlock(azGet(fid, 9), azGet(fid, 10))
+    var i: int = 0
+    while i < gORefN
+        oFindReachable(peek32(gPORef + i * 24))
+        i = i + 1
+    end
+end
+
+# ---- предупреждения DCE (драйвер печатает их сам, как main.cpp) ----
+# kind: 0 = unused extern function, 1 = unused function, 2 = unused global
+var gOWarnKind: [8192]int
+var gOWarnName: [8192]int
+var gOWarnN: int = 0
+
+func oWarnAdd(kind: int, name: int)
+    if gOWarnN < 8192
+        gOWarnKind[gOWarnN] = kind
+        gOWarnName[gOWarnN] = name
+        gOWarnN = gOWarnN + 1
+    end
+end
+
+func oWarnCount() -> int
+    return gOWarnN
+end
+
+func oWarnKindAt(i: int) -> int
+    return gOWarnKind[i]
+end
+
+func oWarnNameAt(i: int) -> int
+    return gOWarnName[i]
+end
+
+# ---- DCE-половина optimize() (optimizer.cpp:298-428) ----
+
+func oDce(koDriver: int)
+    # точка входа: main, иначе первая не-extern функция (298-313)
+    var entry: int = 0
+    var i: int = 0
+    while i < gFuncN
+        var fn: int = gFuncIds[i]
+        if azGet(fn, 11) == 0
+            if entry == 0
+                entry = fn
+            end
+        end
+        i = i + 1
+    end
+    i = 0
+    while i < gFuncN
+        var fn2: int = gFuncIds[i]
+        if azGet(fn2, 11) == 0
+            if azStrLitEq(azGet(fn2, 0), "main") == 1
+                entry = fn2
+                i = gFuncN
+            end
+        end
+        i = i + 1
+    end
+    if entry == 0
+        return
+    end
+    gNReach = 0
+    oFindReachable(azGet(entry, 0))
+
+    # функции из глобальных инициализаторов живы (324-333)
+    i = 0
+    while i < gGlobalN
+        var gid: int = gGlobalIds[i]
+        oRefReset()
+        oCollectFuncRefsE(azGet(gid, 7))
+        var k: int = 0
+        while k < gORefN
+            oFindReachable(peek32(gPORef + k * 24))
+            k = k + 1
+        end
+        i = i + 1
+    end
+
+    # koDriver: cleanup-хук обязан жить со всеми своими вызовами (335-355)
+    if koDriver == 1
+        var cleanId: int = -1
+        i = 0
+        while i < gFuncN
+            var fn3: int = gFuncIds[i]
+            if azGet(fn3, 11) == 0
+                if azStrLitEq(azGet(fn3, 0), "cleanup") == 1
+                    cleanId = fn3
+                end
+            end
+            i = i + 1
+        end
+        if cleanId >= 0
+            oRefReset()
+            oCollectFuncRefsBlock(azGet(cleanId, 9), azGet(cleanId, 10))
+            var k2: int = 0
+            while k2 < gORefN
+                oFindReachable(peek32(gPORef + k2 * 24))
+                k2 = k2 + 1
+            end
+            if oSetHas(gPReach, gNReach, azGet(cleanId, 0)) == 0
+                if gNReach < 8192
+                    poke32(gPReach + gNReach * 24, azGet(cleanId, 0))
+                    gNReach = gNReach + 1
+                end
+            end
+        end
+    end
+
+    # usedExterns: внешние имена, на которые ссылаются тела достижимых (357-368)
+    gNExtn = 0
+    i = 0
+    while i < gFuncN
+        var fn4: int = gFuncIds[i]
+        if azGet(fn4, 11) == 0
+            if oSetHas(gPReach, gNReach, azGet(fn4, 0)) == 1
+                oRefReset()
+                oCollectFuncRefsBlock(azGet(fn4, 9), azGet(fn4, 10))
+                var k3: int = 0
+                while k3 < gORefN
+                    var rn: int = peek32(gPORef + k3 * 24)
+                    if oIsUserFuncId(rn) < 0
+                        if oSetHas(gPExtn, gNExtn, rn) == 0
+                            if gNExtn < 4096
+                                poke32(gPExtn + gNExtn * 24, rn)
+                                gNExtn = gNExtn + 1
+                            end
+                        end
+                    end
+                    k3 = k3 + 1
+                end
+            end
+        end
+        i = i + 1
+    end
+
+    # удаление функций: пересборка окна H_FUNCS (370-389)
+    azListBegin()
+    i = 0
+    while i < gFuncN
+        var fn5: int = gFuncIds[i]
+        var keep: int = 1
+        if azGet(fn5, 11) != 0
+            # extern: жив, только если на него ссылаются
+            if oSetHas(gPExtn, gNExtn, azGet(fn5, 0)) == 0
+                keep = 0
+                oWarnAdd(0, azGet(fn5, 0))
+                gORf = gORf + 1
+            end
+        else
+            if oSetHas(gPReach, gNReach, azGet(fn5, 0)) == 0
+                keep = 0
+                oWarnAdd(1, azGet(fn5, 0))
+                gORf = gORf + 1
+            end
+        end
+        if keep == 1
+            azListPush(fn5)
+        end
+        i = i + 1
+    end
+    azListEnd()
+    gH[H_FUNCS] = gLStart
+    gH[H_FUNCS + 1] = gLLen
+
+    # usedGlobals: по телам достижимых, затем замыкание по init'ам (391-415)
+    gNGlUsed = 0
+    i = 0
+    while i < gFuncN
+        var fn6: int = gFuncIds[i]
+        if azGet(fn6, 11) == 0
+            if oSetHas(gPReach, gNReach, azGet(fn6, 0)) == 1
+                oRefReset()
+                oCollectGlobalRefsBlock(azGet(fn6, 9), azGet(fn6, 10))
+                var k4: int = 0
+                while k4 < gORefN
+                    var gn: int = peek32(gPORef + k4 * 24)
+                    if oSetHas(gPGlUsed, gNGlUsed, gn) == 0
+                        if gNGlUsed < 4096
+                            poke32(gPGlUsed + gNGlUsed * 24, gn)
+                            gNGlUsed = gNGlUsed + 1
+                        end
+                    end
+                    k4 = k4 + 1
+                end
+            end
+        end
+        i = i + 1
+    end
+    var changed: int = 1
+    while changed == 1
+        changed = 0
+        i = 0
+        while i < gGlobalN
+            var g2: int = gGlobalIds[i]
+            if oSetHas(gPGlUsed, gNGlUsed, azGet(g2, 0)) == 1
+                oRefReset()
+                oCollectGlobalRefsE(azGet(g2, 7))
+                var k5: int = 0
+                while k5 < gORefN
+                    var gn2: int = peek32(gPORef + k5 * 24)
+                    if oSetHas(gPGlUsed, gNGlUsed, gn2) == 0
+                        if gNGlUsed < 4096
+                            oTbPut(gPGlUsed, gNGlUsed, gn2)
+                            gNGlUsed = gNGlUsed + 1
+                        end
+                        changed = 1
+                    end
+                    k5 = k5 + 1
+                end
+            end
+            i = i + 1
+        end
+    end
+
+    # удаление глобалов: пересборка окна H_GLOBALS (417-426)
+    azListBegin()
+    i = 0
+    while i < gGlobalN
+        var g3: int = gGlobalIds[i]
+        if oSetHas(gPGlUsed, gNGlUsed, azGet(g3, 0)) == 1
+            azListPush(g3)
+        else
+            oWarnAdd(2, azGet(g3, 0))
+            gORg = gORg + 1
+        end
+        i = i + 1
+    end
+    azListEnd()
+    gH[H_GLOBALS] = gLStart
+    gH[H_GLOBALS + 1] = gLLen
+end
+
+# ---- speedReduce* (optimizer.cpp:1630-1798) ----
+# Возвращает новый id узла (0 = без изменений) — тот же паттерн, что у
+# oFoldExpr/oSimplifyExpr: родитель пишет через azGet/azSet по полю.
+
+func oSpeedReduceE(e: int, w: int) -> int
+    if e == 0
+        return 0
+    end
+    var t: int = azTag(e)
+    if t == N_BINARY
+        var nl: int = oSpeedReduceE(azGet(e, 0), w)
+        if nl != 0
+            azSet(e, 0, nl)
+        end
+        var nr: int = oSpeedReduceE(azGet(e, 1), w)
+        if nr != 0
+            azSet(e, 1, nr)
+        end
+        if gOAllowPow2 == 0
+            return 0
+        end
+        var op: int = azGet(e, 2)
+        # x * k  ->  (x << a) +- (x << b)   (1639-1674)
+        if oOpIs(op, "*") == 1
+            if oDefinitelyInt(azGet(e, 0)) == 0
+                return 0
+            end
+            if oDefinitelyInt(azGet(e, 1)) == 0
+                return 0
+            end
+            if oMaySide(azGet(e, 0)) == 1
+                return 0
+            end
+            if oMaySide(azGet(e, 1)) == 0
+            else
+                return 0
+            end
+            var kRight: int = 0
+            var k: int = 0
+            var xp: int = azGet(e, 0)
+            if oIsConstInt(azGet(e, 1)) == 1
+                kRight = 1
+                k = gOI64
+            else
+                if oIsConstInt(azGet(e, 0)) == 0
+                    return 0
+                end
+                k = gOI64
+                xp = azGet(e, 1)
+            end
+            if k == 0 || k == 1 || k == -1
+                return 0
+            end
+            var ak: int = k
+            if k < 0
+                ak = 0 - k
+            end
+            var foundA: int = -1
+            var foundB: int = -1
+            var usePlus: int = 0
+            var a: int = 1
+            while a <= 62 && foundA < 0
+                var pa: int = 1
+                var sh: int = 0
+                while sh < a
+                    pa = pa * 2
+                    sh = sh + 1
+                end
+                if pa <= ak + ak + 1
+                    var bb: int = 0
+                    while bb <= a && foundA < 0
+                        var pb: int = 1
+                        var sh2: int = 0
+                        while sh2 < bb
+                            pb = pb * 2
+                            sh2 = sh2 + 1
+                        end
+                        if pa + pb == ak
+                            foundA = a
+                            foundB = bb
+                            usePlus = 1
+                        end
+                        if pa - pb == ak
+                            if foundA < 0
+                                foundA = a
+                                foundB = bb
+                                usePlus = 0
+                            end
+                        end
+                        bb = bb + 1
+                    end
+                end
+                a = a + 1
+            end
+            if foundA < 0
+                return 0
+            end
+            var xa: int = oMakeBinary("<<", oClone(xp), oMakeNum(foundA))
+            var xb: int = oClone(xp)
+            if foundB != 0
+                xb = oMakeBinary("<<", oClone(xp), oMakeNum(foundB))
+            end
+            var inner: int = 0
+            if usePlus == 1
+                inner = oMakeBinary("+", xa, xb)
+            else
+                inner = oMakeBinary("-", xa, xb)
+            end
+            gOSr = gOSr + 1
+            if k < 0
+                return oMakeUnary("-", inner)
+            end
+            return inner
+        end
+        # x / k  или  x % k  при |k| = степень двойки (1675-1728)
+        var isDiv: int = 0
+        if oOpIs(op, "/") == 1
+            isDiv = 1
+        end
+        var isMod: int = 0
+        if oOpIs(op, "%") == 1
+            isMod = 1
+        end
+        if oOpIs(op, "//") == 1
+            isMod = 1
+        end
+        if isDiv == 0 && isMod == 0
+            return 0
+        end
+        if oDefinitelyInt(azGet(e, 0)) == 0
+            return 0
+        end
+        if oDefinitelyInt(azGet(e, 1)) == 0
+            return 0
+        end
+        if oIsConstInt(azGet(e, 1)) == 0
+            return 0
+        end
+        var rv: int = gOI64
+        var n: int = 0
+        var negDiv: int = 0
+        if oIsPow2(rv) == 1
+            negDiv = 0
+            n = gOSh
+        else
+            if rv < 0
+                if oIsPow2(0 - rv) == 1
+                    negDiv = 1
+                    n = gOSh
+                else
+                    return 0
+                end
+            else
+                return 0
+            end
+        end
+        if n < 1 || n >= w
+            return 0
+        end
+        if oMaySide(azGet(e, 0)) == 1
+            return 0
+        end
+        var x: int = azGet(e, 0)
+        var xKeep: int = oClone(x)
+        var sign: int = oMakeBinary(">>", oClone(x), oMakeNum(w - 1))
+        var mask: int = oMakeNum((1 << n) - 1)
+        var corr: int = oMakeBinary("&", oMakeBinary("-", oMakeNum(0), oClone(sign)), mask)
+        var tv: int = oMakeBinary("+", oClone(x), corr)
+        var tShift: int = oClone(tv)
+        var tSign: int = tv
+        var q: int = oMakeBinary("|", oMakeBinary(">>", tShift, oMakeNum(n)), oMakeBinary("<<", oMakeBinary("-", oMakeNum(0), oMakeBinary(">>", tSign, oMakeNum(w - 1))), oMakeNum(w - n)))
+        gOSr = gOSr + 1
+        if isDiv == 1
+            if negDiv == 1
+                return oMakeUnary("-", q)
+            end
+            return q
+        end
+        return oMakeBinary("-", xKeep, oMakeBinary("<<", q, oMakeNum(n)))
+    end
+    if t == N_UNARY
+        var nu: int = oSpeedReduceE(azGet(e, 1), w)
+        if nu != 0
+            azSet(e, 1, nu)
+        end
+        return 0
+    end
+    if t == N_CALL
+        var nc: int = oSpeedReduceE(azGet(e, 1), w)
+        if nc != 0
+            azSet(e, 1, nc)
+        end
+        var as: int = azGet(e, 2)
+        var an: int = azGet(e, 3)
+        var i: int = 0
+        while i < an
+            var slot: int = gSideBase + (as + i) * 4
+            var na: int = oSpeedReduceE(peek32(slot), w)
+            if na != 0
+                poke32(slot, na)
+            end
+            i = i + 1
+        end
+        return 0
+    end
+    if t == N_ARRAYACC
+        var na2: int = oSpeedReduceE(azGet(e, 0), w)
+        if na2 != 0
+            azSet(e, 0, na2)
+        end
+        var ni: int = oSpeedReduceE(azGet(e, 1), w)
+        if ni != 0
+            azSet(e, 1, ni)
+        end
+        return 0
+    end
+    if t == N_MEMBER
+        var nm2: int = oSpeedReduceE(azGet(e, 0), w)
+        if nm2 != 0
+            azSet(e, 0, nm2)
+        end
+        return 0
+    end
+    if t == N_DEREF
+        var nd: int = oSpeedReduceE(azGet(e, 0), w)
+        if nd != 0
+            azSet(e, 0, nd)
+        end
+        return 0
+    end
+    return 0
+end
+
+func oSpeedReduceStmt(sid: int, w: int)
+    if sid == 0
+        return
+    end
+    var t: int = azTag(sid)
+    if t == N_VARDECL
+        var n1: int = oSpeedReduceE(azGet(sid, 7), w)
+        if n1 != 0
+            azSet(sid, 7, n1)
+        end
+        return
+    end
+    if t == N_RETURN
+        var n2: int = oSpeedReduceE(azGet(sid, 0), w)
+        if n2 != 0
+            azSet(sid, 0, n2)
+        end
+        return
+    end
+    if t == N_EXPRSTMT
+        var n3: int = oSpeedReduceE(azGet(sid, 0), w)
+        if n3 != 0
+            azSet(sid, 0, n3)
+        end
+        return
+    end
+    if t == N_ASSIGN
+        var n4: int = oSpeedReduceE(azGet(sid, 3), w)
+        if n4 != 0
+            azSet(sid, 3, n4)
+        end
+        var n5: int = oSpeedReduceE(azGet(sid, 4), w)
+        if n5 != 0
+            azSet(sid, 4, n5)
+        end
+        return
+    end
+    if t == N_PTRASSIGN
+        var n6: int = oSpeedReduceE(azGet(sid, 0), w)
+        if n6 != 0
+            azSet(sid, 0, n6)
+        end
+        var n7: int = oSpeedReduceE(azGet(sid, 1), w)
+        if n7 != 0
+            azSet(sid, 1, n7)
+        end
+        return
+    end
+    if t == N_IF
+        var n8: int = oSpeedReduceE(azGet(sid, 0), w)
+        if n8 != 0
+            azSet(sid, 0, n8)
+        end
+        oSpeedReduceBlock(azGet(sid, 1), azGet(sid, 2), w)
+        oSpeedReduceBlock(azGet(sid, 3), azGet(sid, 4), w)
+        return
+    end
+    if t == N_WHILE
+        var n9: int = oSpeedReduceE(azGet(sid, 0), w)
+        if n9 != 0
+            azSet(sid, 0, n9)
+        end
+        oSpeedReduceBlock(azGet(sid, 1), azGet(sid, 2), w)
+        return
+    end
+    if t == N_LOOP
+        oSpeedReduceBlock(azGet(sid, 0), azGet(sid, 1), w)
+        return
+    end
+    if t == N_SWITCH
+        var n10: int = oSpeedReduceE(azGet(sid, 0), w)
+        if n10 != 0
+            azSet(sid, 0, n10)
+        end
+        var cs: int = azGet(sid, 1)
+        var cl: int = azGet(sid, 2)
+        var k: int = 0
+        while k + 3 <= cl
+            var slot: int = gSideBase + (cs + k) * 4
+            var n11: int = oSpeedReduceE(peek32(slot), w)
+            if n11 != 0
+                poke32(slot, n11)
+            end
+            oSpeedReduceBlock(peek32(gSideBase + (cs + k + 1) * 4), peek32(gSideBase + (cs + k + 2) * 4), w)
+            k = k + 3
+        end
+        return
+    end
+    if t == N_FOR
+        var n12: int = oSpeedReduceE(azGet(sid, 1), w)
+        if n12 != 0
+            azSet(sid, 1, n12)
+        end
+        var n13: int = oSpeedReduceE(azGet(sid, 2), w)
+        if n13 != 0
+            azSet(sid, 2, n13)
+        end
+        var n14: int = oSpeedReduceE(azGet(sid, 3), w)
+        if n14 != 0
+            azSet(sid, 3, n14)
+        end
+        oSpeedReduceBlock(azGet(sid, 4), azGet(sid, 5), w)
+        return
+    end
+end
+
+func oSpeedReduceBlock(sa: int, la: int, w: int)
+    var i: int = 0
+    while i < la
+        oSpeedReduceStmt(peek32(gSideBase + (sa + i) * 4), w)
+        i = i + 1
+    end
+end
+
+# speedStrengthReduce (1785-1798): w из arch, пасс по функциям и глобалам
+func oSpeedStrengthReduce(arch: int)
+    var w: int = 0
+    if arch == 2 || arch == 4
+        w = 64
+    end
+    if arch == 1 || arch == 3
+        w = 32
+    end
+    if w == 0
+        return
+    end
+    var i: int = 0
+    while i < gFuncN
+        var fn: int = gFuncIds[i]
+        if azGet(fn, 11) == 0
+            oCollectLocalKinds(fn)
+            oSpeedReduceBlock(azGet(fn, 9), azGet(fn, 10), w)
+        end
+        i = i + 1
+    end
+    i = 0
+    while i < gGlobalN
+        var g: int = gGlobalIds[i]
+        var n: int = oSpeedReduceE(azGet(g, 7), w)
+        if n != 0
+            azSet(g, 7, n)
+        end
+        i = i + 1
+    end
+end
+
+# =====================================================================
+# oOptRun — ТОЧКА ВХОДА (аналог Optimizer::optimize, optimizer.cpp:255-429)
+#   level:    0=None(-0r) 1=Basic(-1r) 2=Max(-2r) 3=Speed(-3r)
+#   allowPow2: 0 для classic-x86 (allowPow2Div), 1 для ARM/STM32/WASM
+#   isLib:    prog.isLibrary — библиотека не оптимизируется (259)
+#   koDriver: prog.koDriver — cleanup-хук (335-355)
+#   arch:     prog.arch (0=Auto 1=X86_32 2=X86_64 3=ARM 4=ARM64)
+# Возвращает 1, если были хоть какие-то изменения (для сообщений драйвера).
+# =====================================================================
+
+func oOptRun(level: int, allowPow2: int, isLib: int, koDriver: int, arch: int) -> int
+    oTabReset()
+    gOAllowPow2 = allowPow2
+    gOWarnN = 0
+    if isLib == 1
+        return 0
+    end
+    if level == 0
+        return 0
+    end
+    oFnUserBuild()
+    oGlSetBuild()
+
+    # Max/Speed: tiny-inlining до цикла (276-278)
+    if level == 2 || level == 3
+        oInlineTinyFunctions()
+    end
+    var maxIter: int = 4
+    if level == 2 || level == 3
+        maxIter = 5
+    end
+    var iter: int = 0
+    while iter < maxIter
+        var before: int = gORm
+        oFoldConstants()
+        oSimplifyExprs()
+        oPropagateLocals()
+        oStructuralClean()
+        oPruneConstBranches()
+        oCleanupIfShapes()
+        oCanonicalCmp()
+        oPullPow2Products()
+        oMergeNestedIfs()
+        if level == 2 || level == 3
+            oDeadStoreElimination()
+        end
+        if gORm == before
+            iter = maxIter
+        else
+            iter = iter + 1
+        end
+    end
+    if level == 3
+        oSpeedStrengthReduce(arch)
+    end
+    oDce(koDriver)
+    if gORm + gOSr + gOProp + gORf + gORg > 0
+        return 1
+    end
+    return 0
+end
+
