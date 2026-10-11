@@ -1036,8 +1036,8 @@ func oFoldExpr(sa: int)
     var t: int = azTag(e)
     if t == N_BINARY
         var a: int = azNodeAddr(e)
-        oFoldExpr(a + 0)
-        oFoldExpr(a + 4)
+        oFoldExpr(a + 8)
+        oFoldExpr(a + 12)
         var l: int = azGet(e, 0)
         var r: int = azGet(e, 1)
         # константные строки: "ab" + "cd" -> "abcd", ==/!= -> 0/1
@@ -1332,44 +1332,44 @@ func oFoldStmt(sid: int)
     var t: int = azTag(sid)
     var a: int = azNodeAddr(sid)
     if t == N_VARDECL
-        oFoldExpr(a + 28)
+        oFoldExpr(a + 36)
         return
     end
     if t == N_RETURN
-        oFoldExpr(a + 0)
+        oFoldExpr(a + 8)
         return
     end
     if t == N_EXPRSTMT
-        oFoldExpr(a + 0)
+        oFoldExpr(a + 8)
         return
     end
     if t == N_ASSIGN
-        oFoldExpr(a + 12)
-        oFoldExpr(a + 16)
+        oFoldExpr(a + 20)
+        oFoldExpr(a + 24)
         return
     end
     if t == N_PTRASSIGN
-        oFoldExpr(a + 0)
-        oFoldExpr(a + 4)
+        oFoldExpr(a + 8)
+        oFoldExpr(a + 12)
         return
     end
     if t == N_IF
-        oFoldExpr(a + 0)
-        oFoldBlock(a + 4, a + 8)
+        oFoldExpr(a + 8)
         oFoldBlock(a + 12, a + 16)
+        oFoldBlock(a + 20, a + 24)
         return
     end
     if t == N_WHILE
-        oFoldExpr(a + 0)
-        oFoldBlock(a + 4, a + 8)
+        oFoldExpr(a + 8)
+        oFoldBlock(a + 12, a + 16)
         return
     end
     if t == N_LOOP
-        oFoldBlock(a + 0, a + 4)
+        oFoldBlock(a + 8, a + 12)
         return
     end
     if t == N_SWITCH
-        oFoldExpr(a + 0)
+        oFoldExpr(a + 8)
         var cs: int = azGet(sid, 1)
         var cl: int = azGet(sid, 2)
         var k: int = 0
@@ -1381,10 +1381,10 @@ func oFoldStmt(sid: int)
         return
     end
     if t == N_FOR
-        oFoldExpr(a + 4)
-        oFoldExpr(a + 8)
         oFoldExpr(a + 12)
-        oFoldBlock(a + 16, a + 20)
+        oFoldExpr(a + 16)
+        oFoldExpr(a + 20)
+        oFoldBlock(a + 24, a + 28)
         return
     end
 end
@@ -1497,7 +1497,7 @@ func oFoldConstants()
         var fn: int = gFuncIds[i]
         if azGet(fn, 11) == 0
             var fa: int = azNodeAddr(fn)
-            oFoldBlock(fa + 36, fa + 40)
+            oFoldBlock(fa + 44, fa + 48)
         end
         i = i + 1
     end
@@ -1575,8 +1575,8 @@ func oSimplifyExpr(sa: int)
     var t: int = azTag(e)
     if t == N_BINARY
         var a: int = azNodeAddr(e)
-        oSimplifyExpr(a + 0)
-        oSimplifyExpr(a + 4)
+        oSimplifyExpr(a + 8)
+        oSimplifyExpr(a + 12)
         var l: int = azGet(e, 0)
         var r: int = azGet(e, 1)
         var op: int = azGet(e, 2)
@@ -1968,7 +1968,7 @@ func oSimplifyExpr(sa: int)
     end
     if t == N_UNARY
         var ua: int = azNodeAddr(e)
-        oSimplifyExpr(ua + 4)
+        oSimplifyExpr(ua + 12)
         var uop: int = azGet(e, 0)
         var oper: int = azGet(e, 1)
         if oOpIs(uop, "-") == 1 || oOpIs(uop, "~") == 1
@@ -2057,44 +2057,44 @@ func oSimplifyStmt(sid: int)
     var t: int = azTag(sid)
     var a: int = azNodeAddr(sid)
     if t == N_VARDECL
-        oSimplifyExpr(a + 28)
+        oSimplifyExpr(a + 36)
         return
     end
     if t == N_RETURN
-        oSimplifyExpr(a + 0)
+        oSimplifyExpr(a + 8)
         return
     end
     if t == N_EXPRSTMT
-        oSimplifyExpr(a + 0)
+        oSimplifyExpr(a + 8)
         return
     end
     if t == N_ASSIGN
-        oSimplifyExpr(a + 12)
-        oSimplifyExpr(a + 16)
+        oSimplifyExpr(a + 20)
+        oSimplifyExpr(a + 24)
         return
     end
     if t == N_PTRASSIGN
-        oSimplifyExpr(a + 0)
-        oSimplifyExpr(a + 4)
+        oSimplifyExpr(a + 8)
+        oSimplifyExpr(a + 12)
         return
     end
     if t == N_IF
-        oSimplifyExpr(a + 0)
-        oSimplifyBlock(a + 4, a + 8)
+        oSimplifyExpr(a + 8)
         oSimplifyBlock(a + 12, a + 16)
+        oSimplifyBlock(a + 20, a + 24)
         return
     end
     if t == N_WHILE
-        oSimplifyExpr(a + 0)
-        oSimplifyBlock(a + 4, a + 8)
+        oSimplifyExpr(a + 8)
+        oSimplifyBlock(a + 12, a + 16)
         return
     end
     if t == N_LOOP
-        oSimplifyBlock(a + 0, a + 4)
+        oSimplifyBlock(a + 8, a + 12)
         return
     end
     if t == N_SWITCH
-        oSimplifyExpr(a + 0)
+        oSimplifyExpr(a + 8)
         var cs: int = azGet(sid, 1)
         var cl: int = azGet(sid, 2)
         var k: int = 0
@@ -2106,10 +2106,10 @@ func oSimplifyStmt(sid: int)
         return
     end
     if t == N_FOR
-        oSimplifyExpr(a + 4)
-        oSimplifyExpr(a + 8)
         oSimplifyExpr(a + 12)
-        oSimplifyBlock(a + 16, a + 20)
+        oSimplifyExpr(a + 16)
+        oSimplifyExpr(a + 20)
+        oSimplifyBlock(a + 24, a + 28)
         return
     end
 end
@@ -2234,7 +2234,7 @@ func oSimplifyExprs()
         if azGet(fn2, 11) == 0
             oCollectLocalKinds(fn2)
             var fa: int = azNodeAddr(fn2)
-            oSimplifyBlock(fa + 36, fa + 40)
+            oSimplifyBlock(fa + 44, fa + 48)
         end
         i = i + 1
     end
@@ -2485,29 +2485,29 @@ func oPE(sa: int)
     var a: int = azNodeAddr(e)
     var t: int = azTag(e)
     if t == N_UNARY
-        oPE(a + 4)
+        oPE(a + 12)
         return
     end
     if t == N_BINARY
-        oPE(a + 0)
-        oPE(a + 4)
+        oPE(a + 8)
+        oPE(a + 12)
         return
     end
     if t == N_MEMBER
-        oPE(a + 0)
+        oPE(a + 8)
         return
     end
     if t == N_ARRAYACC
-        oPE(a + 0)
-        oPE(a + 4)
+        oPE(a + 8)
+        oPE(a + 12)
         return
     end
     if t == N_DEREF
-        oPE(a + 0)
+        oPE(a + 8)
         return
     end
     if t == N_CALL
-        oPE(a + 4)
+        oPE(a + 12)
         var as: int = azGet(e, 2)
         var an: int = azGet(e, 3)
         var k: int = 0
@@ -2555,7 +2555,7 @@ func oPStmt(sid: int)
         else
             gOFull = 1
         end
-        oPE(a + 28)
+        oPE(a + 36)
         if oSetHas(gPAddr, gNAddr, name) == 1
             oKillName(name)
             return
@@ -2599,52 +2599,52 @@ func oPStmt(sid: int)
         return
     end
     if t == N_RETURN
-        oPE(a + 0)
+        oPE(a + 8)
         return
     end
     if t == N_EXPRSTMT
-        oPE(a + 0)
+        oPE(a + 8)
         return
     end
     if t == N_ASSIGN
-        oPE(a + 12)
-        oPE(a + 16)
+        oPE(a + 20)
+        oPE(a + 24)
         oKillName(azGet(sid, 0))
         return
     end
     if t == N_PTRASSIGN
-        oPE(a + 0)
-        oPE(a + 4)
+        oPE(a + 8)
+        oPE(a + 12)
         return
     end
     if t == N_IF
-        oPE(a + 0)
-        oPS(a + 4, a + 8)
+        oPE(a + 8)
         oPS(a + 12, a + 16)
+        oPS(a + 20, a + 24)
         return
     end
     if t == N_WHILE
         oKillAsnBlock(azGet(sid, 1), azGet(sid, 2))
-        oPE(a + 0)
-        oPS(a + 4, a + 8)
+        oPE(a + 8)
+        oPS(a + 12, a + 16)
         return
     end
     if t == N_LOOP
         oKillAsnBlock(azGet(sid, 0), azGet(sid, 1))
-        oPS(a + 0, a + 4)
+        oPS(a + 8, a + 12)
         return
     end
     if t == N_FOR
-        oPE(a + 4)
-        oPE(a + 8)
         oPE(a + 12)
+        oPE(a + 16)
+        oPE(a + 20)
         oKillName(azGet(sid, 0))
         oKillAsnBlock(azGet(sid, 4), azGet(sid, 5))
-        oPS(a + 16, a + 20)
+        oPS(a + 24, a + 28)
         return
     end
     if t == N_SWITCH
-        oPE(a + 0)
+        oPE(a + 8)
         var cs: int = azGet(sid, 1)
         var cl: int = azGet(sid, 2)
         var k: int = 0
@@ -2708,7 +2708,7 @@ func oPropagateLocals()
             oCollLoc(azGet(fn, 9), azGet(fn, 10))
             oCollAsnInto(azGet(fn, 9), azGet(fn, 10), 1)
             oCollAddrS(azGet(fn, 9), azGet(fn, 10))
-            oPS(fa + 36, fa + 40)
+            oPS(fa + 44, fa + 48)
         end
         i = i + 1
     end
@@ -2860,7 +2860,7 @@ func oStructuralClean()
         var fn: int = gFuncIds[i]
         if azGet(fn, 11) == 0
             var fa: int = azNodeAddr(fn)
-            oStructBlock(fa + 36, fa + 40)
+            oStructBlock(fa + 44, fa + 48)
             # 6) trailing void `return;`
             var s0: int = peek32(fa + 36)
             var n0: int = peek32(fa + 40)
@@ -2982,7 +2982,7 @@ func oPruneConstBranches()
         var fn: int = gFuncIds[i]
         if azGet(fn, 11) == 0
             var fa: int = azNodeAddr(fn)
-            oPruneBlock(fa + 36, fa + 40)
+            oPruneBlock(fa + 44, fa + 48)
         end
         i = i + 1
     end
@@ -3138,7 +3138,7 @@ func oCleanupIfShapes()
         var fn: int = gFuncIds[i]
         if azGet(fn, 11) == 0
             var fa: int = azNodeAddr(fn)
-            oCleanupIfBlock(fa + 36, fa + 40)
+            oCleanupIfBlock(fa + 44, fa + 48)
         end
         i = i + 1
     end
@@ -3154,8 +3154,8 @@ func oCanonExpr(sa: int)
     var t: int = azTag(e)
     if t == N_BINARY
         var a: int = azNodeAddr(e)
-        oCanonExpr(a + 0)
-        oCanonExpr(a + 4)
+        oCanonExpr(a + 8)
+        oCanonExpr(a + 12)
         if oOpIs(azGet(e, 2), ">") == 1
             if oDefinitelyInt(azGet(e, 0)) == 1
                 if oDefinitelyInt(azGet(e, 1)) == 1
@@ -3209,38 +3209,38 @@ func oCanonStmt(sid: int)
     var t: int = azTag(sid)
     var a: int = azNodeAddr(sid)
     if t == N_VARDECL
-        oCanonExpr(a + 28)
+        oCanonExpr(a + 36)
         return
     end
     if t == N_RETURN
-        oCanonExpr(a + 0)
+        oCanonExpr(a + 8)
         return
     end
     if t == N_EXPRSTMT
-        oCanonExpr(a + 0)
+        oCanonExpr(a + 8)
         return
     end
     if t == N_ASSIGN
-        oCanonExpr(a + 12)
-        oCanonExpr(a + 16)
+        oCanonExpr(a + 20)
+        oCanonExpr(a + 24)
         return
     end
     if t == N_PTRASSIGN
-        oCanonExpr(a + 0)
-        oCanonExpr(a + 4)
+        oCanonExpr(a + 8)
+        oCanonExpr(a + 12)
         return
     end
     if t == N_IF
-        oCanonBlock(a + 4, a + 8)
         oCanonBlock(a + 12, a + 16)
+        oCanonBlock(a + 20, a + 24)
         return
     end
     if t == N_WHILE
-        oCanonBlock(a + 4, a + 8)
+        oCanonBlock(a + 12, a + 16)
         return
     end
     if t == N_LOOP
-        oCanonBlock(a + 0, a + 4)
+        oCanonBlock(a + 8, a + 12)
         return
     end
     if t == N_SWITCH
@@ -3254,7 +3254,7 @@ func oCanonStmt(sid: int)
         return
     end
     if t == N_FOR
-        oCanonBlock(a + 16, a + 20)
+        oCanonBlock(a + 24, a + 28)
         return
     end
 end
@@ -3281,7 +3281,7 @@ func oCanonicalCmp()
         if azGet(fn, 11) == 0
             oCollectLocalKinds(fn)
             var fa: int = azNodeAddr(fn)
-            oCanonBlock(fa + 36, fa + 40)
+            oCanonBlock(fa + 44, fa + 48)
         end
         i = i + 1
     end
@@ -3349,8 +3349,8 @@ func oPullPow2Expr(sa: int)
     var t: int = azTag(e)
     if t == N_BINARY
         var a: int = azNodeAddr(e)
-        oPullPow2Expr(a + 0)
-        oPullPow2Expr(a + 4)
+        oPullPow2Expr(a + 8)
+        oPullPow2Expr(a + 12)
         if oOpIs(azGet(e, 2), "*") != 1
             return
         end
@@ -3402,38 +3402,38 @@ func oPullPow2Stmt(sid: int)
     var t: int = azTag(sid)
     var a: int = azNodeAddr(sid)
     if t == N_VARDECL
-        oPullPow2Expr(a + 28)
+        oPullPow2Expr(a + 36)
         return
     end
     if t == N_RETURN
-        oPullPow2Expr(a + 0)
+        oPullPow2Expr(a + 8)
         return
     end
     if t == N_EXPRSTMT
-        oPullPow2Expr(a + 0)
+        oPullPow2Expr(a + 8)
         return
     end
     if t == N_ASSIGN
-        oPullPow2Expr(a + 12)
-        oPullPow2Expr(a + 16)
+        oPullPow2Expr(a + 20)
+        oPullPow2Expr(a + 24)
         return
     end
     if t == N_PTRASSIGN
-        oPullPow2Expr(a + 0)
-        oPullPow2Expr(a + 4)
+        oPullPow2Expr(a + 8)
+        oPullPow2Expr(a + 12)
         return
     end
     if t == N_IF
-        oPullPow2Block(a + 4, a + 8)
         oPullPow2Block(a + 12, a + 16)
+        oPullPow2Block(a + 20, a + 24)
         return
     end
     if t == N_WHILE
-        oPullPow2Block(a + 4, a + 8)
+        oPullPow2Block(a + 12, a + 16)
         return
     end
     if t == N_LOOP
-        oPullPow2Block(a + 0, a + 4)
+        oPullPow2Block(a + 8, a + 12)
         return
     end
     if t == N_SWITCH
@@ -3447,7 +3447,7 @@ func oPullPow2Stmt(sid: int)
         return
     end
     if t == N_FOR
-        oPullPow2Block(a + 16, a + 20)
+        oPullPow2Block(a + 24, a + 28)
         return
     end
 end
@@ -3469,7 +3469,7 @@ func oPullPow2Products()
         if azGet(fn, 11) == 0
             oCollectLocalKinds(fn)
             var fa: int = azNodeAddr(fn)
-            oPullPow2Block(fa + 36, fa + 40)
+            oPullPow2Block(fa + 44, fa + 48)
         end
         i = i + 1
     end
@@ -3599,7 +3599,7 @@ func oMergeNestedIfs()
         if azGet(fn, 11) == 0
             oCollectLocalKinds(fn)
             var fa: int = azNodeAddr(fn)
-            oMergeIfBlock(fa + 36, fa + 40)
+            oMergeIfBlock(fa + 44, fa + 48)
         end
         i = i + 1
     end
