@@ -2838,6 +2838,18 @@ size`, **но rc=0 и сломанный ELF всё равно выписыва�
 | `launch/wait/kill` | syscall-обёртки в zio.z (fork=57 execve=59 wait4=61 kill=62) | нужен sys5/sys6 |
 | `mix*`, `disasm` | **ОСТАВИТЬ extern** | по природе C++-тулчейн (g++/cmd_disasm) |
 
+**Начато (work in progress):** use-директивы добавлены в main.z и 116
+механических I/O-замен сделано (err/out/mkdir/exists/mtime/writeFile/
+sleepMs/remove/rmdir/cwd/exeDir/listZ/hasNoMain/scanAppType/setNew/blob*/
+parseErr/parseLine). Первая компиляция вскрыла **коллизии имён** при
+сплайсе (parseRun не дедуплицирует): `sLen` (main.z:182, 43 использования)
+дублирует selfhost/bugfind.z:743, `isCmpOp` дублируется между
+selfhost/bugfind.z:2286 и src/cg_expr.z:1984. Лечение: переименовать
+локальные копии (main.z `sLen` → `mSLen`; в cg_expr.z `isCmpOp` →
+`cgIsCmpOp` со всеми вызовами внутри модуля), затем продолжить карту замен
+(остались readFile/readFiles/preprocessIncludes/expandUse/prepareSource/
+parse/optimize/bugfind/codegen/configure/глобалы/launch-wait-kill).
+
 Проверка после переключения: `make -f Makefile.linux zdriver`, затем
 паритет `build/linux/zenith-z` против `build/linux/zenith` по командам из
 «Сделано 04.10 — шаг 2» (no-args/--help/--version/badcmd/missing-file/-o/
