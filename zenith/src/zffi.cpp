@@ -452,8 +452,11 @@ const zoptstat* zffi_optimize(zprog* p, int optLevel, int allowPow2Div,
     Program& prog = *(Program*)p;
     std::memset(&gOpt, 0, sizeof gOpt);
 
-    OptLevel cliLevel = (optLevel >= 0) ? (OptLevel)optLevel
-                      : (prog.appType == AppType::STM32 ? OptLevel::Max : OptLevel::Basic);
+    // optLevel — упакованное слово осей r + s*8 + d*64 (как oPackAxes в
+    // selfhost/opt.z); <0 = auto (stm32 -> RAM:2, остальное RAM:1).
+    int optWord = (optLevel >= 0) ? optLevel
+                 : (prog.appType == AppType::STM32 ? 2 : 1);
+    OptLevel cliLevel = (OptLevel)optWord;
 
     Optimizer optimizer;
     if (keepAll || (g_mix && g_mix->hasAny)) {

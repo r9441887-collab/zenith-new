@@ -59,6 +59,85 @@ var gORg: int = 0      # removedGlobals
 # WASM/STM32/Android — но speedReduce целиком зависит ещё и от prog.arch)
 var gOAllowPow2: int = 1
 
+# ============ ТРИ ОСИ ОПТИМИЗАЦИЙ (r=ram, s=speed, d=disk) ============
+# Каждая ось несёт свой уровень 0..3 и ВЫБИРАЕТСЯ ОТДЕЛЬНО:
+#   -0r..-3r  — оперативная память (стек/куча/временные)
+#   -0s..-3s  — скорость исполнения
+#   -0d..-3d  — размер на диске (бинарь)
+# Проход помечен МАСКОЙ ОСЕЙ (1=R, 2=S, 4=D) и УРОВНЕМ (tier 1..3) и
+# выполняется, если ХОТЯ БЫ ОДНА активная ось покрывает его tier.
+#
+# Комбинация осей считается «совместной»: каждая additional ось даёт
+# накладные расходы на пересекающиеся проходы (см. oEffCompute):
+#   1 ось  -> 100%   2 оси -> 90%   3 оси -> 98% (плюс конфликтные
+# проходы отключаются целиком — см. oConflictSkip).
+var gOAxisR: int = 0
+var gOAxisS: int = 0
+var gOAxisD: int = 0
+var gOEff: int = 100        # оценка эффективности комбинации в %
+var gOActiveN: int = 0      # сколько осей включено
+
+# упаковка трёх осей в одно слово (обратная совместимость: старый level N
+# == ось R уровня N, т.к. s=d=0 -> N % 8 == N)
+func oPackAxes(r: int, s: int, d: int) -> int
+    return r + s * 8 + d * 64
+end
+
+func oAxisR() -> int
+    return gOAxisR
+end
+
+# маска осей: 1=R, 2=S, 4=D; tier — минимальный уровень прохода
+func oAxisHas(mask: int, tier: int) -> int
+    if (mask & 1) != 0 && gOAxisR >= tier
+        return 1
+    end
+    if (mask & 2) != 0 && gOAxisS >= tier
+        return 1
+    end
+    if (mask & 4) != 0 && gOAxisD >= tier
+        return 1
+    end
+    return 0
+end
+
+# конфликт прохода с активной осью (passId произвольный ключ)
+# 1=inline, 2=speedReduce, 3=pow2prod ... — задаётся при вызове
+func oConflictSkip(passId: int, mask: int) -> int
+    # inlineTiny растит бинарь -> против оси D (disk)
+    if passId == 1 && (mask & 4) != 0 && gOAxisD > 0
+        return 1
+    end
+    # speedReduce (деление->сдвиги) не даёт выигрыша памяти -> против R
+    if passId == 2 && (mask & 1) != 0 && gOAxisR > 0 && gOAxisS == 0
+        return 1
+    end
+    return 0
+end
+
+func oEffCompute()
+    var n: int = 0
+    if gOAxisR > 0
+        n = n + 1
+    end
+    if gOAxisS > 0
+        n = n + 1
+    end
+    if gOAxisD > 0
+        n = n + 1
+    end
+    gOActiveN = n
+    if n <= 1
+        gOEff = 100
+    else
+        if n == 2
+            gOEff = 90
+        else
+            gOEff = 98
+        end
+    end
+end
+
 # переполнение линейных таблиц — опт прерывать нельзя (пулы уже мутированы),
 # поэтому флаг только информационный: паритет упадёт явно, а не молча
 var gOFull: int = 0
@@ -5353,41 +5432,331 @@ end
 # Возвращает 1, если были хоть какие-то изменения (для сообщений драйвера).
 # =====================================================================
 
+# ============ НОВЫЕ ПРОХОДЫ ТРЁХОСЕВОЙ МОДЕЛИ ============
+# oBooleanSimplify (маска 7, tier2): логические тождества
+#   x && 1 -> x ; x && 0 -> 0 ; x || 0 -> x ; x || 1 -> 1 ; константы -> 0/1
+func oBoolSimpE(e: int) -> int
+    if e == 0
+        return 0
+    end
+    if azTag(e) != N_BINARY
+        return 0
+    end
+    var cl: int = oBoolSimpE(azGet(e, 0))
+    if cl != 0
+        azSet(e, 0, cl)
+    end
+    var cr: int = oBoolSimpE(azGet(e, 1))
+    if cr != 0
+        azSet(e, 1, cr)
+    end
+    var op: int = azGet(e, 2)
+    var l: int = azGet(e, 0)
+    var r: int = azGet(e, 1)
+    var isAnd: int = 0
+    if oOpIs(op, "&&") == 1
+        isAnd = 1
+    end
+    var isOr: int = 0
+    if oOpIs(op, "||") == 1
+        isOr = 1
+    end
+    if isAnd == 0 && isOr == 0
+        return 0
+    end
+    if oIsConstInt(l) == 1 && oIsConstInt(r) == 1
+        var lv: int = oNumVal(l)
+        var rv: int = oNumVal(r)
+        if isAnd == 1
+            if lv != 0 && rv != 0
+                return oMakeNum(1)
+            else
+                return oMakeNum(0)
+            end
+        else
+            if lv != 0 || rv != 0
+                return oMakeNum(1)
+            else
+                return oMakeNum(0)
+            end
+        end
+    end
+    if isAnd == 1
+        if oIsConstInt(r) == 1
+            if oNumVal(r) != 0
+                return l
+            else
+                return oMakeNum(0)
+            end
+        end
+        if oIsConstInt(l) == 1
+            if oNumVal(l) != 0
+                return r
+            else
+                return oMakeNum(0)
+            end
+        end
+    else
+        if oIsConstInt(r) == 1
+            if oNumVal(r) != 0
+                return oMakeNum(1)
+            else
+                return l
+            end
+        end
+        if oIsConstInt(l) == 1
+            if oNumVal(l) != 0
+                return oMakeNum(1)
+            else
+                return r
+            end
+        end
+    end
+    return 0
+end
+
+# oShiftCompose (маска 2, tier3): (x << a) << b -> x << (a+b) ; то же для >>
+func oShiftComposeE(e: int) -> int
+    if e == 0
+        return 0
+    end
+    if azTag(e) != N_BINARY
+        return 0
+    end
+    var cl: int = oShiftComposeE(azGet(e, 0))
+    if cl != 0
+        azSet(e, 0, cl)
+    end
+    var cr: int = oShiftComposeE(azGet(e, 1))
+    if cr != 0
+        azSet(e, 1, cr)
+    end
+    var op: int = azGet(e, 2)
+    var isShl: int = 0
+    if oOpIs(op, "<<") == 1
+        isShl = 1
+    end
+    var isShr: int = 0
+    if oOpIs(op, ">>") == 1
+        isShr = 1
+    end
+    if isShl == 0 && isShr == 0
+        return 0
+    end
+    var inner: int = azGet(e, 0)
+    var b: int = azGet(e, 1)
+    if azTag(inner) != N_BINARY
+        return 0
+    end
+    var iop: int = azGet(inner, 2)
+    if isShl == 1
+        if oOpIs(iop, "<<") == 0
+            return 0
+        end
+    else
+        if oOpIs(iop, ">>") == 0
+            return 0
+        end
+    end
+    var a: int = azGet(inner, 1)
+    if oIsConstInt(a) == 0 || oIsConstInt(b) == 0
+        return 0
+    end
+    if oDefinitelyInt(azGet(inner, 0)) == 0
+        return 0
+    end
+    var av: int = oNumVal(a)
+    var bv: int = oNumVal(b)
+    if av < 0 || bv < 0 || av + bv >= 64
+        return 0
+    end
+    gOSr = gOSr + 1
+    return oMakeBinary(op, azGet(inner, 0), oMakeNum(av + bv))
+end
+
+# общий обходчик: mode 0 = boolsimp, 1 = shiftcompose
+func oNewPassE(mode: int, e: int) -> int
+    if mode == 0
+        return oBoolSimpE(e)
+    end
+    return oShiftComposeE(e)
+end
+
+func oNewPassBlock(mode: int, sa: int, la: int)
+    var i: int = 0
+    while i < la
+        var sid: int = peek32(gSideBase + (sa + i) * 4)
+        oNewPassStmt(mode, sid)
+        i = i + 1
+    end
+end
+
+func oNewPassStmt(mode: int, sid: int)
+    if sid == 0
+        return
+    end
+    var t: int = azTag(sid)
+    if t == N_RETURN || t == N_EXPRSTMT
+        var n: int = oNewPassE(mode, azGet(sid, 0))
+        if n != 0
+            azSet(sid, 0, n)
+        end
+        return
+    end
+    if t == N_ASSIGN
+        var n2: int = oNewPassE(mode, azGet(sid, 3))
+        if n2 != 0
+            azSet(sid, 3, n2)
+        end
+        var n3: int = oNewPassE(mode, azGet(sid, 4))
+        if n3 != 0
+            azSet(sid, 4, n3)
+        end
+        return
+    end
+    if t == N_PTRASSIGN
+        var n4: int = oNewPassE(mode, azGet(sid, 0))
+        if n4 != 0
+            azSet(sid, 0, n4)
+        end
+        var n5: int = oNewPassE(mode, azGet(sid, 1))
+        if n5 != 0
+            azSet(sid, 1, n5)
+        end
+        return
+    end
+    if t == N_IF
+        var n6: int = oNewPassE(mode, azGet(sid, 0))
+        if n6 != 0
+            azSet(sid, 0, n6)
+        end
+        oNewPassBlock(mode, azGet(sid, 1), azGet(sid, 2))
+        oNewPassBlock(mode, azGet(sid, 3), azGet(sid, 4))
+        return
+    end
+    if t == N_WHILE
+        var n7: int = oNewPassE(mode, azGet(sid, 0))
+        if n7 != 0
+            azSet(sid, 0, n7)
+        end
+        oNewPassBlock(mode, azGet(sid, 1), azGet(sid, 2))
+        return
+    end
+    if t == N_LOOP
+        oNewPassBlock(mode, azGet(sid, 0), azGet(sid, 1))
+        return
+    end
+    if t == N_SWITCH
+        var n8: int = oNewPassE(mode, azGet(sid, 0))
+        if n8 != 0
+            azSet(sid, 0, n8)
+        end
+        return
+    end
+end
+
+func oNewPass(mode: int)
+    var i: int = 0
+    while i < gFuncN
+        var fn: int = gFuncIds[i]
+        if azGet(fn, 11) == 0
+            oCollectLocalKinds(fn)
+            oNewPassBlock(mode, azGet(fn, 9), azGet(fn, 10))
+        end
+        i = i + 1
+    end
+    i = 0
+    while i < gGlobalN
+        var g: int = gGlobalIds[i]
+        var n: int = oNewPassE(mode, azGet(g, 7))
+        if n != 0
+            azSet(g, 7, n)
+        end
+        i = i + 1
+    end
+end
+
+func oBooleanSimplify()
+    oNewPass(0)
+end
+
+func oShiftCompose()
+    oNewPass(1)
+end
+
 func oOptRun(level: int, allowPow2: int, isLib: int, koDriver: int, arch: int) -> int
     oTabReset()
     gOAllowPow2 = allowPow2
     gOWarnN = 0
+    # level — упакованное слово осей: r + s*8 + d*64 (обратная совместимость:
+    # старый level N == ось R уровня N, т.к. s=d=0)
+    gOAxisR = level % 8
+    gOAxisS = (level / 8) % 8
+    gOAxisD = (level / 64) % 8
+    oEffCompute()
+    gOptLevel = gOAxisR
+    if gOAxisS > gOptLevel
+        gOptLevel = gOAxisS
+    end
+    if gOAxisD > gOptLevel
+        gOptLevel = gOAxisD
+    end
+    gOptIsLib = isLib
     if isLib == 1
         return 0
     end
-    if level == 0
+    if gOActiveN == 0
         return 0
     end
     oFnUserBuild()
     oGlSetBuild()
 
-    # Max/Speed: tiny-inlining до цикла (276-278)
-    if level == 2 || level == 3
+    # tier2 (R|S): tiny-inlining — растит стек/кадр, но убирает вызовы
+    if oAxisHas(3, 2) == 1 && oConflictSkip(1, 3) == 0
         oInlineTinyFunctions()
     end
     var maxIter: int = 4
-    if level == 2 || level == 3
+    if gOptLevel >= 2
         maxIter = 5
+    end
+    if gOptLevel >= 3
+        maxIter = 6
     end
     var iter: int = 0
     while iter < maxIter
         var before: int = gORm
-        oFoldConstants()
-        oSimplifyExprs()
-        oPropagateLocals()
-        oStructuralClean()
-        oPruneConstBranches()
-        oCleanupIfShapes()
-        oCanonicalCmp()
-        oPullPow2Products()
-        oMergeNestedIfs()
-        if level == 2 || level == 3
+        if oAxisHas(7, 1) == 1
+            oFoldConstants()
+        end
+        if oAxisHas(7, 1) == 1
+            oStructuralClean()
+        end
+        if oAxisHas(7, 2) == 1
+            oSimplifyExprs()
+        end
+        if oAxisHas(7, 2) == 1
+            oPropagateLocals()
+        end
+        if oAxisHas(7, 2) == 1
+            oPruneConstBranches()
+        end
+        if oAxisHas(7, 2) == 1
+            oCleanupIfShapes()
+        end
+        if oAxisHas(7, 2) == 1
             oDeadStoreElimination()
+        end
+        if oAxisHas(7, 2) == 1
+            oBooleanSimplify()
+        end
+        if oAxisHas(2, 1) == 1
+            oCanonicalCmp()
+        end
+        if oAxisHas(2, 2) == 1
+            oPullPow2Products()
+        end
+        if oAxisHas(6, 2) == 1
+            oMergeNestedIfs()
         end
         if gORm == before
             iter = maxIter
@@ -5395,8 +5764,12 @@ func oOptRun(level: int, allowPow2: int, isLib: int, koDriver: int, arch: int) -
             iter = iter + 1
         end
     end
-    if level == 3
+    # tier3 (speed): strength-reduce + композиция сдвигов
+    if oAxisHas(2, 3) == 1 && oConflictSkip(2, 2) == 0
         oSpeedStrengthReduce(arch)
+    end
+    if oAxisHas(2, 3) == 1
+        oShiftCompose()
     end
     oDce(koDriver)
     if gORm + gOSr + gOProp + gORf + gORg > 0

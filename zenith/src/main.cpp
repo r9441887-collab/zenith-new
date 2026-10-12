@@ -1237,7 +1237,7 @@ int main(int argc, char* argv[]) {
     bool objMode = false;   // --obj: emit a relocatable ELF64 object (ET_REL)
     bool watchMode = false;
     bool debugInfo = false;
-    int optLevel = -1;   // -1 = auto (stm32: Max, others: Basic); set by -0r/-1r/-2r/--no-opt
+    int optR = -1, optS = 0, optD = 0;  // три оси оптимизаций: r=ram,s=speed,d=disk
     Arch cliArch = Arch::Auto;
     std::vector<std::string> mixCcFiles;   // --cc file.c
     std::vector<std::string> mixCxxFiles;  // --cxx file.cpp
@@ -1265,13 +1265,31 @@ int main(int argc, char* argv[]) {
         } else if (arg == "-g" || arg == "--debug") {
             debugInfo = true;
         } else if (arg == "-0r" || arg == "--0r") {
-            optLevel = (int)OptLevel::None;
+            optR = 0;
         } else if (arg == "-1r" || arg == "--1r") {
-            optLevel = (int)OptLevel::Basic;
+            optR = 1;
         } else if (arg == "-2r" || arg == "--2r") {
-            optLevel = (int)OptLevel::Max;
-        } else if (arg == "-3r" || arg == "--3r" || arg == "--speed") {
-            optLevel = (int)OptLevel::Speed;
+            optR = 2;
+        } else if (arg == "-3r" || arg == "--3r") {
+            optR = 3;
+        } else if (arg == "--speed") {
+            optS = 3;
+        } else if (arg == "-0s" || arg == "--0s") {
+            optS = 0;
+        } else if (arg == "-1s" || arg == "--1s") {
+            optS = 1;
+        } else if (arg == "-2s" || arg == "--2s") {
+            optS = 2;
+        } else if (arg == "-3s" || arg == "--3s") {
+            optS = 3;
+        } else if (arg == "-0d" || arg == "--0d") {
+            optD = 0;
+        } else if (arg == "-1d" || arg == "--1d") {
+            optD = 1;
+        } else if (arg == "-2d" || arg == "--2d") {
+            optD = 2;
+        } else if (arg == "-3d" || arg == "--3d") {
+            optD = 3;
         } else if (arg == "--32bit") {
             cliArch = Arch::X86_32;
         } else if (arg == "--64bit") {
@@ -1505,6 +1523,12 @@ int main(int argc, char* argv[]) {
     }
 
     // ===== C/C++ mixing: compile --cc/--cxx sources, parse the objects =====
+    // Три оси оптимизаций -> упакованное слово r + s*8 + d*64 (та же
+    // раскладка, что в selfhost/opt.z oPackAxes). Auto: без явных осей
+    // включаем RAM:1 (прежний Basic); с явной осью остальные = 0.
+    if (optR < 0) optR = (optS == 0 && optD == 0) ? 1 : 0;
+    int optWord = optR + optS * 8 + optD * 64;
+
     std::unique_ptr<mix::MixContext> mixCtx;
     if (!mixCcFiles.empty() || !mixCxxFiles.empty()) {
         if (prog.appType == AppType::STM32 || prog.appType == AppType::WASM) {
@@ -1527,7 +1551,11 @@ int main(int argc, char* argv[]) {
         else
             mixCtx->target = mix::Target::Flat;
         // C/C++ optimizer level: mirror the zenith side (auto -> -O2).
-        mixCtx->cOptLevel = (optLevel >= 0) ? optLevel : 1;
+        // Уровень -O для микса = максимум по активным осям (r/s/d).
+        int cmax = optR;
+        if (optS > cmax) cmax = optS;
+        if (optD > cmax) cmax = optD;
+        mixCtx->cOptLevel = (cmax >= 0) ? cmax : 1;
         for (auto& f : mixCcFiles) {
             std::string err;
             if (!mixCtx->addSource(f, false, {}, err)) {
@@ -1624,9 +1652,8 @@ int main(int argc, char* argv[]) {
     if (bugfindAST(prog, fs::path(inputFile).string(), nullptr)) return 1;
 
     // Optimize: remove unused functions and globals
-    // For STM32 targets the optimizer runs in aggressive size/RAM mode.
-    OptLevel cliLevel = (optLevel >= 0) ? (OptLevel)optLevel
-                      : (prog.appType == AppType::STM32 ? OptLevel::Max : OptLevel::Basic);
+    // Оси r/s/d упакованы в optWord (r + s*8 + d*64) — как в selfhost/opt.z.
+    OptLevel cliLevel = (OptLevel)optWord;
     if (!noOpt) {
         Optimizer optimizer;
         // C/C++ mixing: keep every z function (mixed C objects may reference
@@ -1680,8 +1707,9 @@ int main(int argc, char* argv[]) {
                       << ", propagated " << optResult.propagated << std::endl;
         }
     }
-    if (optLevel >= 0 && prog.appType == AppType::STM32) {
-        std::cout << "STM32 optimization level: -" << (int)cliLevel << "r" << std::endl;
+    if (optR >= 0 && prog.appType == AppType::STM32) {
+        std::cout << "STM32 optimization axes: r=" << optR << " s=" << optS
+                  << " d=" << optD << std::endl;
     }
 
     if (prog.appType == AppType::EFI) {
@@ -1771,7 +1799,7 @@ int main(int argc, char* argv[]) {
                         for (auto& u : mixCtx->undefFuncs) std::cerr << " " << u;
                         std::cerr << "\n";
                     }
-                    IROpt::run(ir, optLevel == (int)OptLevel::Speed,
+                    IROpt::run(ir, optS == 3,
                                (mixCtx && mixCtx->hasAny) ? &mixCtx->undefFuncs : nullptr);
                 }
                 int after = 0;

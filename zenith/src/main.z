@@ -168,14 +168,18 @@ func mOptWarn(i: int)
     eprintln("'")
 end
 
-# zffi_optimize: уровень <0 = по умолчанию (Basic); предупреждения DCE —
-# на stderr, как в main.cpp
-func mOptimize(blob: int, level: int, allowPow2: int) -> int
-    var lv: int = level
-    if lv < 0
-        lv = 1
+# zffi_optimize: оси r/s/d упакованы в слово (см. oPackAxes); предупреждения
+# DCE — на stderr, как в main.cpp
+func mOptimize(blob: int, r: int, s: int, d: int, allowPow2: int) -> int
+    # auto: без явных осей -> RAM:1 (как прежний Basic); с явными -> r=0
+    if r < 0
+        if s == 0 && d == 0
+            r = 1
+        else
+            r = 0
+        end
     end
-    oOptRun(lv, allowPow2, gProgLib, gProgKo, pArch())
+    oOptRun(oPackAxes(r, s, d), allowPow2, gProgLib, gProgKo, pArch())
     var wn: int = oWarnCount()
     var i: int = 0
     while i < wn
@@ -1431,7 +1435,7 @@ func cmdBuild(libModeIn: int, bugOn: int, bugStrict: int) -> int
         return 1
     end
 
-    mOptimize(prog, -1, 0)
+    mOptimize(prog, -1, 0, 0, 0)
 
     var t: int = pAppType()
     if t == APP_EFI
@@ -2274,7 +2278,10 @@ func main(argc: int, argv: int) -> int
     var debugInfo: int = 0
     var watchMode: int = 0
     var ccMode: int = 0
-    var optLevel: int = -1
+    var optR: int = -1
+    var optS: int = 0
+    var optD: int = 0
+    var optMax: int = 1
     var archOpt: int = 0
 
     sSet(&gOut, "a.exe")
@@ -2304,13 +2311,31 @@ func main(argc: int, argv: int) -> int
         else if sEq(a, "-g") || sEq(a, "--debug")
             debugInfo = 1
         else if sEq(a, "-0r") || sEq(a, "--0r")
-            optLevel = 0
+            optR = 0
         else if sEq(a, "-1r") || sEq(a, "--1r")
-            optLevel = 1
+            optR = 1
         else if sEq(a, "-2r") || sEq(a, "--2r")
-            optLevel = 2
-        else if sEq(a, "-3r") || sEq(a, "--3r") || sEq(a, "--speed")
-            optLevel = 3
+            optR = 2
+        else if sEq(a, "-3r") || sEq(a, "--3r")
+            optR = 3
+        else if sEq(a, "--speed")
+            optS = 3
+        else if sEq(a, "-0s") || sEq(a, "--0s")
+            optS = 0
+        else if sEq(a, "-1s") || sEq(a, "--1s")
+            optS = 1
+        else if sEq(a, "-2s") || sEq(a, "--2s")
+            optS = 2
+        else if sEq(a, "-3s") || sEq(a, "--3s")
+            optS = 3
+        else if sEq(a, "-0d") || sEq(a, "--0d")
+            optD = 0
+        else if sEq(a, "-1d") || sEq(a, "--1d")
+            optD = 1
+        else if sEq(a, "-2d") || sEq(a, "--2d")
+            optD = 2
+        else if sEq(a, "-3d") || sEq(a, "--3d")
+            optD = 3
         else if sEq(a, "--32bit")
             archOpt = 1
         else if sEq(a, "--64bit")
@@ -2541,9 +2566,17 @@ func main(argc: int, argv: int) -> int
             mtgt = MIX_PE
         end
         cgMixTarget = mtgt
+        # уровень -O для C/C++-микса = максимум по активным осям (r/s/d)
         var cOpt: int = 1
-        if optLevel >= 0
-            cOpt = optLevel
+        var amax: int = optR
+        if optS > amax
+            amax = optS
+        end
+        if optD > amax
+            amax = optD
+        end
+        if amax >= 0
+            cOpt = amax
         end
         cgMixCOpt = cOpt
         var mi: int = 0
@@ -2655,7 +2688,7 @@ func main(argc: int, argv: int) -> int
         if t == APP_STM32 || t == APP_ARM64 || t == APP_ANDROID || t == APP_WASM
             allowPow2 = 1
         end
-        mOptimize(prog, optLevel, allowPow2)
+        mOptimize(prog, optR, optS, optD, allowPow2)
     end
 
     # ---- output file name ----
