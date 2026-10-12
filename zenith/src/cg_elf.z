@@ -20,6 +20,7 @@
 # RIP-relative, shifting the whole image by a constant base changes ONLY the
 # header VAs, never any disp32.
 use cg_expr
+use cg_mix
 
 # ---- ELF64 constants (codegen_elf.cpp:45..85) ----
 const CG_EI_NIDENT = 16
@@ -4734,7 +4735,19 @@ func cgBuildELF()
         poke8(cgCode + dispPos + 3, (disp >> 24) & 0xFF)
         i = i + 1
     end
-    # mixDynCells (codegen_elf.cpp:666) — пусто: mixCtx есть только у `--cxx`.
+    # mixDynCells (codegen_elf.cpp:666): 8-байтовые ячейки-указатели уже
+    # размещены resolve() в .data — здесь они только попадают в общий список
+    # rela-символов со своим soname (байты не добавляются).
+    var mdcI: int = 0
+    while mdcI < cgMixDcN
+        if cgGotN < 8192
+            cgGotSym[cgGotN] = cgMixDcSym[mdcI]
+            cgGotSoname[cgGotN] = cgMixDcSoname[mdcI]
+            cgGotSlot[cgGotN] = cgMixDcRVA[mdcI]
+            cgGotN = cgGotN + 1
+        end
+        mdcI = mdcI + 1
+    end
 
     # ---- .dynstr / .dynsym / .rela / .hash (:690..810) ----
     var dynBlobSize: int = 0
@@ -4796,12 +4809,30 @@ func cgBuildELF()
             end
             j = j + 1
         end
+        # copy-символы (codegen_elf.cpp:723..733): R_X86_64_COPY-объекты
+        # (libc-данные через mov sym(%rip)) получают dynstr/dynsym-записи,
+        # но слота GOT себе не делают.
+        var crs: int = 0
+        while crs < cgMixCrN
+            var csym: int = cgMixCrSym[crs]
+            if cgElSymIdxFind(csym) < 0
+                cgElSymIdxPut(csym, cgElSymN)
+                if cgElSymN < 4096
+                    cgElSym[cgElSymN] = csym
+                    cgElSymN = cgElSymN + 1
+                end
+                cgElStrOffPut(csym, cgElW - cgElDynStrStart)
+                cgElPutStr(csym)
+                cgElPut8(0)
+            end
+            crs = crs + 1
+        end
         cgElDynStrLen = cgElW - cgElDynStrStart
 
         # ---- .dynsym: нулевой вход + по одному на каждый символ (:734..760) ----
-        # copyRelocs (R_X86_64_COPY) даёт здесь определённые OBJECT-записи;
-        # в selfhost они пусты (их даёт только mix), так что каждый вход —
-        # неопределённый STT_FUNC.
+        # copyRelocs (R_X86_64_COPY) даёт здесь определённые OBJECT-записи:
+        # st_shndx=2 (.data), st_value=адрес copy-ячейки, st_size — размер
+        # из .dynsym хост-библиотеки (как в codegen_elf.cpp:746..758).
         cgElDynSymStart = cgElW
         var z: int = 0
         while z < 24
@@ -4812,11 +4843,41 @@ func cgBuildELF()
         while si < cgElSymN
             var s: int = cgElSym[si]
             cgElPut32(cgElStrOffFind(s))
-            cgElPut8((CG_STB_GLOBAL * 16) + CG_STT_FUNC)
+            var isCopy: int = 0
+            var copyRVA: int = 0
+            var crj: int = 0
+            while crj < cgMixCrN
+                if cgStrIdsEq(cgMixCrSym[crj], s) == 1
+                    isCopy = 1
+                    copyRVA = cgMixCrRVA[crj]
+                end
+                crj = crj + 1
+            end
+            if isCopy == 1
+                cgElPut8((CG_STB_GLOBAL * 16) + CG_STT_OBJECT)
+            else
+                cgElPut8((CG_STB_GLOBAL * 16) + CG_STT_FUNC)
+            end
             cgElPut8(0)
-            cgElPut16(0)
-            cgElPut64(0)
-            cgElPut64(8)
+            if isCopy == 1
+                cgElPut16(2)
+            else
+                cgElPut16(0)
+            end
+            if isCopy == 1
+                cgElPut64(CG_LOAD_BASE + copyRVA)
+            else
+                cgElPut64(0)
+            end
+            if isCopy == 1
+                var csz: int = cgMixProbeSizeOf(s)
+                if csz == 0
+                    csz = 8
+                end
+                cgElPut64(csz)
+            else
+                cgElPut64(8)
+            end
             si = si + 1
         end
         cgElDynSymLen = cgElW - cgElDynSymStart
@@ -4829,6 +4890,15 @@ func cgBuildELF()
             cgElPut64(((cgElSymIdxFind(cgGotSym[ri]) + 1) * 4294967296) + CG_R_X86_64_64)
             cgElPut64(0)
             ri = ri + 1
+        end
+        # copy-relocation: библиотечный объект копируется в нашу ячейку
+        # при загрузке — как -no-pie линковка (codegen_elf.cpp:775..779)
+        var crr: int = 0
+        while crr < cgMixCrN
+            cgElPut64(CG_LOAD_BASE + cgMixCrRVA[crr])
+            cgElPut64(((cgElSymIdxFind(cgMixCrSym[crr]) + 1) * 4294967296) + CG_R_X86_64_COPY)
+            cgElPut64(0)
+            crr = crr + 1
         end
         cgElRelaLen = cgElW - cgElRelaStart
 
@@ -6587,12 +6657,24 @@ func cgGenerateWide()
         cgEmitDisasmBlob()
     end
 
+    # C/C++ mix step 1 (codegen.cpp:8931): бакетизация секций объектов и
+    # регистрация определений — ДО фиксации баз секций.
+    cgMixLayout()
+
     cgFixupSectionRVAs()
 
     # codegen.cpp:8749..8753 — KO-режим выходит РЕШИТЬ фикстуры через
     # resolveFixups()/resolveJmpFixups() (вызываются уже внутри buildKO).
     if cgKoDriver() != 0
         cgBuildKO()
+        return
+    end
+
+    # C/C++ mix step 2 (codegen.cpp:8946): релокации объектов, ctor-таблица,
+    # $mixcrt0. Нужны финальные RVA секций.
+    cgMixResolve()
+    if cgMixErrIs() == 1
+        cgErrSet(cgMixErrStr())
         return
     end
 
@@ -6630,6 +6712,15 @@ func cgGenerateWide()
         while cgRDataLen % 16 != 0
             cgRDataPush(0)
         end
+    end
+
+    # Linux ELF (codegen.cpp:8974..8977): resolve() и поздний пул строк
+    # подвинули .rdata/.data — перезапекаем mix-ссылки по новым базам,
+    # затем абсолютные патчи образа (applyMixAbsPatches, :9011) и сборка.
+    if cgMixHasAny != 0
+        cgFixupSectionRVAs()
+        cgMixRebaseELF()
+        cgMixApplyAbsPatches(CG_LOAD_BASE)
     end
 
     # codegen.cpp:8825..8831 — ET_DYN .so или ET_EXEC; PE-ветка не портирована

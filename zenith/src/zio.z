@@ -139,6 +139,8 @@ func zEnvBuild()
     zEnvN = k
 end
 
+const ZSYS_DUP2: int = 33
+
 # запуск процесса: fork + execve(argv[0], argv, envp); возвращает pid или -1.
 # zffi_launch (zffi.cpp:848) звал execvp — здесь прямой execve, т.к. argv[0]
 # в драйвере всегда полный путь (каталог бинарника/компилятора).
@@ -186,6 +188,58 @@ func zKill(pid: int)
     sys2(ZSYS_KILL, pid, 9)
     var st: int = alloc(8)
     sys4(ZSYS_WAIT4, pid, st, 0, 0)
+end
+
+# запуск с заглушённым stderr у дитяти — аналог `2>/dev/null` в system()-
+# команде C++-mix (mix.cpp:176): компилятор C/C++ в пайплайне молчит,
+# его диагностика в пользовательский терминал не попадает.
+func zLaunchQuiet(argv: int) -> int
+    var a0: int = zpPtrAt(argv)
+    if a0 == 0
+        return 0 - 1
+    end
+    zEnvBuild()
+    var pid: int = sys3(ZSYS_FORK, 0, 0, 0)
+    if pid < 0
+        return 0 - 1
+    end
+    if pid == 0
+        var dn: int = sys3(ZSYS_OPEN, "/dev/null", 1, 0)
+        if dn >= 0
+            sys2(ZSYS_DUP2, dn, 2)
+        end
+        sys3(ZSYS_EXECVE, a0, argv, zEnvArr)
+        sys1(ZSYS_EXIT_GROUP, 127)
+    end
+    return pid
+end
+
+# запуск с перенаправлением stdout в файл и заглушённым stderr —
+# probeToolchainFile (mix.cpp:276): результат "cc -print-file-name=lib"
+# читается из файла.
+func zLaunchOut(argv: int, outPath: int) -> int
+    var a0: int = zpPtrAt(argv)
+    if a0 == 0
+        return 0 - 1
+    end
+    zEnvBuild()
+    var pid: int = sys3(ZSYS_FORK, 0, 0, 0)
+    if pid < 0
+        return 0 - 1
+    end
+    if pid == 0
+        var fd: int = sys3(ZSYS_OPEN, outPath, 577, 420)
+        if fd >= 0
+            sys2(ZSYS_DUP2, fd, 1)
+        end
+        var dn: int = sys3(ZSYS_OPEN, "/dev/null", 1, 0)
+        if dn >= 0
+            sys2(ZSYS_DUP2, dn, 2)
+        end
+        sys3(ZSYS_EXECVE, a0, argv, zEnvArr)
+        sys1(ZSYS_EXIT_GROUP, 127)
+    end
+    return pid
 end
 
 # ---- слот ошибки ----
@@ -250,6 +304,11 @@ func zGrow(p: int, oc: int, nc: int) -> int
         poke8(q + i, peek8(p + i))
         i = i + 1
     end
+    # старый буфер ОСВОБОЖДАЕМ: каждый вызовующий заменяет указатель
+    # (`buf = zGrow(buf, ...)`), а bump-хип держит 64 МиБ — чтение
+    # многомегабайтовых .so (пробы syslibs) с удвоением без free()
+    # выедало кучу за несколько символов.
+    free(p)
     return q
 end
 
@@ -595,6 +654,165 @@ func zGetEnv(name: int) -> int
         end
     end
     return 0
+end
+
+# ---- realpath (замена libc realpath — директива «только syscall») ----------
+# weakly_canonical, как ожидает zpCanon (src/zprep.z:306): путь делается
+# абсолютным (getcwd/readlink /proc/self/cwd), каждый компонент проверяется
+# readlink(2) — симлинки разрешаются полностью (лимит 40 переходов), хвост,
+# которого ещё нет на диске, нормализуется лексически ('.'/'..' — в рамках
+# уже накопленного префикса). Возврат — конвенция сисколлов: 0 = успех
+# (в out NUL-канонический путь), иначе ошибка; ровно её проверяет zpCanon:
+# успех -> берём tmp, неудача -> лексический zpNormalize.
+var zrpW1: int = 0
+var zrpW2: int = 0
+var zrpL: int = 0
+
+func realpath(path: int, out: int) -> int
+    if zrpW1 == 0
+        zrpW1 = alloc(4096)
+        zrpW2 = alloc(4096)
+        zrpL = alloc(4096)
+    end
+    if path == 0 || peek8(path) == 0
+        return 1
+    end
+    # ---- 1. абсолютный путь в рабочем буфере ----
+    var w: int = zrpW1
+    var wl: int = 0
+    if peek8(path) == 47
+        wl = zLen(path)
+        if wl > 4094
+            return 1
+        end
+        var t: int = 0
+        while t < wl
+            poke8(w + t, peek8(path + t))
+            t = t + 1
+        end
+    else
+        wl = sys3(ZSYS_READLINK, "/proc/self/cwd", w, 4095)
+        if wl <= 0
+            return 1
+        end
+        var pl: int = zLen(path)
+        if wl + 1 + pl > 4094
+            return 1
+        end
+        poke8(w + wl, 47)
+        wl = wl + 1
+        var t: int = 0
+        while t < pl
+            poke8(w + wl + t, peek8(path + t))
+            t = t + 1
+        end
+        wl = wl + pl
+    end
+    poke8(w + wl, 0)
+    # ---- 2. канонический префикс: начинаем с корня ----
+    poke8(out, 47)
+    poke8(out + 1, 0)
+    var ol: int = 1
+    var wi: int = 0
+    var hops: int = 0
+    var guard: int = 0
+    while guard < 65536
+        guard = guard + 1
+        while peek8(w + wi) == 47
+            wi = wi + 1
+        end
+        if peek8(w + wi) == 0
+            return 0
+        end
+        var s: int = wi
+        while peek8(w + wi) != 0 && peek8(w + wi) != 47
+            wi = wi + 1
+        end
+        var cl: int = wi - s
+        if cl == 1 && peek8(w + s) == 46
+            # ".": пропустить
+            ol = ol
+        else
+            if cl == 2 && peek8(w + s) == 46 && peek8(w + s + 1) == 46
+                # "..": снять последний компонент из префикса (корень не трогаем)
+                if ol > 1
+                    var e2: int = ol - 1
+                    while e2 > 0 && peek8(out + e2) != 47
+                        e2 = e2 - 1
+                    end
+                    if e2 <= 1
+                        ol = 1
+                        poke8(out + 1, 0)
+                    else
+                        ol = e2
+                        poke8(out + ol, 0)
+                    end
+                end
+            else
+                # обычный компонент: добавить к префиксу и спросить readlink
+                if ol + cl > 4094
+                    return 1
+                end
+                var olSave: int = ol
+                if ol > 1
+                    poke8(out + ol, 47)
+                    ol = ol + 1
+                end
+                var j: int = 0
+                while j < cl
+                    poke8(out + ol + j, peek8(w + s + j))
+                    j = j + 1
+                end
+                ol = ol + cl
+                poke8(out + ol, 0)
+                var n: int = sys3(ZSYS_READLINK, out, zrpL, 4095)
+                if n >= 0
+                    # симлинк: развернуть цель перед остатком
+                    hops = hops + 1
+                    if hops > 40
+                        return 1
+                    end
+                    poke8(zrpL + n, 0)
+                    var rest: int = w + wi
+                    var rl: int = zLen(rest)
+                    var ln: int = n
+                    if ln + rl > 4094
+                        return 1
+                    end
+                    var wo: int = zrpW2
+                    if w == zrpW2
+                        wo = zrpW1
+                    end
+                    var t: int = 0
+                    while t < ln
+                        poke8(wo + t, peek8(zrpL + t))
+                        t = t + 1
+                    end
+                    t = 0
+                    while t < rl
+                        poke8(wo + ln + t, peek8(rest + t))
+                        t = t + 1
+                    end
+                    poke8(wo + ln + rl, 0)
+                    if peek8(zrpL) == 47
+                        # абсолютная цель: снова от корня
+                        ol = 1
+                        poke8(out + 1, 0)
+                    else
+                        # относительная: откатить компонент, цель — от каталога симлинка
+                        ol = olSave
+                        poke8(out + ol, 0)
+                    end
+                    w = wo
+                    wi = 0
+                end
+                # негатив readlink = не симлинк (EINVAL) или нет на диске
+                # (ENOENT): хвост добираем лексически — это и есть
+                # weakly_canonical, который и обещал комментарий zprep
+            end
+        end
+    end
+    return 1
 end
 
 # ---- каталоги: getdents64 (217), libc opendir/readdir запрещены ----

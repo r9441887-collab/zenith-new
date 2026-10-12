@@ -75,12 +75,55 @@ func zRdLE(p: int, n: int) -> int
     return v
 end
 
+# сисколл fstat (x86-64: 5) — в src/zio.z вынесен только stat(4)
+const ZSYS_FSTAT: int = 5
+
+# mmap-чтение файла ВНЕ внутренней кучи: аренам парсера (nodes/side/str)
+# принадлежит ~60 из 64 МиБ bump-хипа, а пробы syslibs читают
+# многомегабайтовые .so (libc ~2 МиB, libstdc++ ~2.4 МиB). struct stat:
+# st_size по смещению 48 (x86-64).
+func zSysMapFile(path: int, outLen: int) -> int
+    var fd: int = sys3(ZSYS_OPEN, path, 0, 0)
+    if fd < 0
+        return 0
+    end
+    var st: int = alloc(160)
+    if sys2(ZSYS_FSTAT, fd, st) < 0
+        sys1(ZSYS_CLOSE, fd)
+        free(st)
+        return 0
+    end
+    var size: int = zRdLE(st + 48, 8)
+    free(st)
+    if size <= 0
+        sys1(ZSYS_CLOSE, fd)
+        return 0
+    end
+    var m: int = sys6(ZSYS_MMAP, 0, size, 1, 2, fd, 0)
+    sys1(ZSYS_CLOSE, fd)
+    if m < 0
+        return 0
+    end
+    poke(outLen, size)
+    return m
+end
+
 # parseElfDynSym: вернуть размер символа (0 = нет), kindOut — 1 ф./ifunc,
-# 2 объект, 0 неизвестно (syslibs.cpp:158-243, дословно)
+# 2 объект, 0 неизвестно (syslibs.cpp:158-243, дословно). Буфер — mmap
+# (см. zSysMapFile), разбор читает его напрямую, после — munmap.
 func zParseElfDynSym(path: int, name: int, kindOut: int) -> int
     var il: int = 0
-    var d: int = zReadFileQuiet(path, &il)
+    var d: int = zSysMapFile(path, &il)
     if d == 0 || il < 64
+        return 0
+    end
+    var r: int = zParseElfDynSymBuf(d, il, name, kindOut)
+    sys2(ZSYS_MUNMAP, d, il)
+    return r
+end
+
+func zParseElfDynSymBuf(d: int, il: int, name: int, kindOut: int) -> int
+    if il < 64
         return 0
     end
     var etype: int = zRdLE(d + 16, 2)

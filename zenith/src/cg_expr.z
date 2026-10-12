@@ -7150,9 +7150,16 @@ func cgEmitCallBody(c: int) -> int
     # Is the callee an `extern func` (codegen.cpp:6141..6158)? C++ also pulls
     # dllName-less auto-imports out of externFuncMap; the selfhost driver has
     # no embedded-DLL import map, so the ZAST `f11`/`f12` pair is the whole
-    # story here.
+    # story here. Имя DLL (f12) в selfhost не читается: динамический импорт
+    # запрещён директивой «только syscall» (ветка ниже только ошибается и
+    # эмитит заглушку FF 15), так что прежний мёртвый local dllId удалён —
+    # оптимизатор снимал его объявление, но не присваивание, и кодоген
+    # падал с "undefined variable".
     var isExtern: int = 0
-    var dllId: int = 0
+    # параметры extern-объявления для манглинга mix-вызова (codegen.cpp:6173:
+    # mixPtypes собираются из extern-декларации callee, первое совпадение)
+    var mixPs: int = -1
+    var mixN: int = -1
     var fs: int = cgH(H_FUNCS)
     var fl: int = cgH(H_FUNCS + 1)
     var i: int = 0
@@ -7160,7 +7167,10 @@ func cgEmitCallBody(c: int) -> int
         var fid: int = cgSide(fs + i)
         if cgTag(fid) == N_FUNC && cgF(fid, 11) == 1 && cgStrIdsEq(cgF(fid, 0), name) == 1
             isExtern = 1
-            dllId = cgF(fid, 12)
+            if mixPs < 0
+                mixPs = cgF(fid, 1)
+                mixN = cgF(fid, 2) / 7
+            end
         end
         i = i + 1
     end
@@ -7460,34 +7470,54 @@ func cgEmitCallBody(c: int) -> int
         return 0
     end
 
-    # C/C++ mixing (codegen.cpp:6127) has no selfhost equivalent — mixCtx is
-    # a `--cxx` driver construct — so mixLocalCall is always false here.
-    if isExtern != 0 && cgObjOutput == 0
-        # A relocatable --obj object has no startup relocator to fill a GOT
-        # slot, so that case falls to the plain rel32 below; this arm is the
-        # dynamic-loader path of a normal ELF.
-        if cgSysvAbi != 0
-            # ДИРЕКТИВА «ТОЛЬКО СИСКОЛЛЫ» (05.10, часть 6; развёрнута
-            # в части 21): extern-вызов через GOT/PT_INTERP/DT_NEEDED —
-            # запрещён. Прямые вызовы libc/других DSO в selfhost-образах
-            # не эмитятся ни при каком условии; всё, что нужно, уже
-            # закрыто syscall-билтинами (cgTryLinuxCall), а vk-импорт
-            # перешёл на свой syscall-загрузчик (cgEmitVkLoader).
-            cgErrSet("extern call through the dynamic loader is forbidden (syscall-only directive); use builtins or raw syscalls")
-            emit8(0xFF)
-            emit8(0x15)
-            emit32(0)
+    # C/C++ mixing (codegen.cpp:6164..6183): если callee предоставляет
+    # смешанный объект — прямой вызов его (возможно, мангленного) символа;
+    # это ОБХОДИТ и путь импорта, и запрет директивы (вызов идёт в свой
+    # образ, а не в libc). Маршрутизация работает и для не-extern вызова
+    # C-функции, объявленной в .z без декларации (ptypes пустые).
+    var mixSymId: int = 0
+    if cgMixHasAny != 0
+        if mixPs < 0
+            mixPs = 0
+            mixN = 0
+        end
+        if cgMixProvidesLocal2(name, mixPs, mixN) == 1
+            mixSymId = cgMixLocalSymbol(name, mixPs, mixN)
+        end
+    end
+
+    if mixSymId != 0
+        emit8(0xE8)
+        cgPushCallFix(cgCodeLen, mixSymId)
+        emit32(0)
+    else
+        if isExtern != 0 && cgObjOutput == 0
+            # A relocatable --obj object has no startup relocator to fill a GOT
+            # slot, so that case falls to the plain rel32 below; this arm is the
+            # dynamic-loader path of a normal ELF.
+            if cgSysvAbi != 0
+                # ДИРЕКТИВА «ТОЛЬКО СИСКОЛЛЫ» (05.10, часть 6; развёрнута
+                # в части 21): extern-вызов через GOT/PT_INTERP/DT_NEEDED —
+                # запрещён. Прямые вызовы libc/других DSO в selfhost-образах
+                # не эмитятся ни при каком условии; всё, что нужно, уже
+                # закрыто syscall-билтинами (cgTryLinuxCall), а vk-импорт
+                # перешёл на свой syscall-загрузчик (cgEmitVkLoader).
+                cgErrSet("extern call through the dynamic loader is forbidden (syscall-only directive); use builtins or raw syscalls")
+                emit8(0xFF)
+                emit8(0x15)
+                emit32(0)
+            else
+                # Win64 `FF 15` through importCallFixups — layer 2 (PE).
+                cgErrSet("Win64 DLL import call is not ported to codegen.z yet")
+                emit8(0xFF)
+                emit8(0x15)
+                emit32(0)
+            end
         else
-            # Win64 `FF 15` through importCallFixups — layer 2 (PE).
-            cgErrSet("Win64 DLL import call is not ported to codegen.z yet")
-            emit8(0xFF)
-            emit8(0x15)
+            emit8(0xE8)
+            cgPushCallFix(cgCodeLen, name)
             emit32(0)
         end
-    else
-        emit8(0xE8)
-        cgPushCallFix(cgCodeLen, name)
-        emit32(0)
     end
 
     if stackAlloc <= 127

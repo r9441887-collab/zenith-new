@@ -102,7 +102,7 @@ const TError: int = 83
 # ast + парсер (~6-7k строк), это десятки тысяч токенов. 8192 не хватало.
 # 05.10: 131072 переполнен на сплайсе `_cgtest.z` (selfhost/parser + lower +
 # ast + lexer + весь cg_* ≈ 130k токенов) — поднято до 524288 (~37 МБ BSS).
-const TOK_CAP: int = 1048576
+const TOK_CAP: int = 524288
 # Весь spliced-исходник одной программы лексируется одним lexInit(), так что
 # буфер держит ВСЕ строковые литералы программы разом. 4 МиБ вместо 256 КиБ:
 # src/cg_httpdl_blob.z вшивает байты HTTP-download-движка (≈478 КиБ) восемью
@@ -111,7 +111,7 @@ const STR_CAP: int = 4194304
 const MSG_CAP: int = 4096
 const ERR_CAP: int = 262144
 
-var gToks: [1048576]Tok
+var gToks: [524288]Tok
 var gSrc: int = 0
 var gLen: int = 0
 var gStart: int = 0

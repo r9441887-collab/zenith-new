@@ -1,8 +1,9 @@
 # Часть 20 — «фронтенд в без-libc ELF»: lexer/parser/AST через selfhost-кодоген.
 #
-# Харнесс скомпилирован ЭТАЛОНОМ (build/linux/zenith) и потому может
-# пользоваться libc (open/read/write/close — extern'ы): сам харнесс — это
-# инструмент, а не артефакт под проверкой. Артефакт — то, что получается
+# Харнесс скомпилирован ЭТАЛОНОМ (build/linux/zenith), но I/O самого
+# харнесса идёт сырыми сисколлами (open/read/write/close — не extern'ы,
+# а локальные обёртки ниже): сам харнесс — это инструмент, а не артефакт
+# под проверкой. Артефакт — то, что получается
 # из cgGenerateWide(): статический ELF без PT_INTERP и DT_NEEDED, печать
 # через write(1), выход через exit_group, память — bump-хип в .bss.
 #
@@ -19,13 +20,57 @@ app linux
 use ../selfhost/parser
 use codegen
 
-# libc — только для I/O самого харнесса. В образе, который мы собираем,
-# extern-путей быть не должно: cgElfImpN == 0 и есть главный признак
-# «только syscall».
-extern func open(path: int, flags: int, mode: int) -> int
-extern func read(fd: int, buf: int, n: int) -> int
-extern func write(fd: int, buf: int, n: int) -> int
-extern func close(fd: int) -> int
+# Сырые сисколлы вместо libc (директива «только syscall»): open(2)=2,
+# read=0, write=1, close=3. Сигнатура и семантика — те же, что у прежних
+# extern'ов (OTTRUNC=577=O_WRONLY|O_CREAT|O_TRUNC, режим 0755=493).
+# Слоты параметров — схема sysN из src/zio.z: N аргументов -> paramBytes
+# = N*8, k-й аргумент на [rbp - N*8 + k*8]; результат пишется в слот
+# последнего аргумента.
+func open(path: int, flags: int, mode: int) -> int
+    asm {
+        mov rax, 2
+        mov rdi, [rbp-24]
+        mov rsi, [rbp-16]
+        mov rdx, [rbp-8]
+        syscall
+        mov [rbp-8], rax
+    }
+    return mode
+end
+
+func read(fd: int, buf: int, n: int) -> int
+    asm {
+        xor rax, rax
+        mov rdi, [rbp-24]
+        mov rsi, [rbp-16]
+        mov rdx, [rbp-8]
+        syscall
+        mov [rbp-8], rax
+    }
+    return n
+end
+
+func write(fd: int, buf: int, n: int) -> int
+    asm {
+        mov rax, 1
+        mov rdi, [rbp-24]
+        mov rsi, [rbp-16]
+        mov rdx, [rbp-8]
+        syscall
+        mov [rbp-8], rax
+    }
+    return n
+end
+
+func close(fd: int) -> int
+    asm {
+        mov rax, 3
+        mov rdi, [rbp-8]
+        syscall
+        mov [rbp-8], rax
+    }
+    return fd
+end
 
 const IN_PATH: string = "build/linux/cgfront_in.z"
 const OUT_PATH: string = "build/linux/cgfront_out.elf"

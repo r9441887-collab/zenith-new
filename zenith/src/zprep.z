@@ -21,7 +21,8 @@
 #     сама директива живёт в комментарии; вызывается ДО сплайса use'ов
 #     (фикс части 22).
 
-extern func realpath(path: int, resolved: int) -> int
+# realpath объявлен в src/zio.z (честная реализация на readlink(2) —
+# libc-внедрение запрещено директивой «только syscall»).
 
 # ---- слот ошибки ----
 var zpErr: int = 0

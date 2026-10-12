@@ -28,14 +28,72 @@ const CG_JFIX_MAX: int = 65536
 
 # Внутренняя куча Zenith (bump-хип в .bss, 64 MiB) — слишком мало для
 # 17.6-мегабайтового js-блоба: рост cgCode/cgImg упирался в её потолок,
-# а сумма шагов удвоения (64K+...+33.5M) съедала кучу целиком. Буферы
-# кодогена существуют только внутри драйвера — их содержимое это то, что
-# кладётся в контейнеры srcA..srcN, поэтому перевод на libc heap не
-# меняет ни одного байта паритета. realloc(0, n) == malloc(n), а
-# realloc(p, n) сохраняет содержимое и освобождает старый блок сам.
-# `malloc`/`free` здесь недоступны как имена: free — builtin codegen
-# (codegen.cpp:3076), поэтому освобождение отдаём realloc'у.
-extern func realloc(p: int, n: int) -> int
+# а сумма шагов удвоения (64K+...+33.5M) съедала кучу целиком.
+#
+# ЧИСТЫЙ .z realloc на сырых сисколлах (директива «только syscall» —
+# extern libc запрещён в selfhost-образе): каждый блок — отдельная
+# анонимная mmap-регионция, поэтому потолка в 64 MiB нет вообще (как и
+# у libc, уходящей в mmap для крупных блоков). Формат заголовка повторяет
+# билтин alloc (cg_expr.z:3296): [p-16] = размер регионa целиком,
+# [p-8] = размер полезной нагрузки. realloc(0, n) == alloc(n), рост —
+# mmap + копия + munmap старого, шринк — тот же указатель (libc-семантика).
+# Освобождение внутренним free (cg_expr.z:3418) не пользуются — эти буферы
+# живут только в этой паре realloc-вызовов (комментарий codegen.cpp:3076).
+func cgMmapAnon(n: int) -> int
+    asm {
+        mov rax, 9
+        xor rdi, rdi
+        mov rsi, [rbp-8]
+        mov rdx, 3
+        mov r10, 0x22
+        mov r8, -1
+        xor r9, r9
+        syscall
+        mov [rbp-8], rax
+    }
+    return n
+end
+
+func cgMunmap(a: int, n: int) -> int
+    asm {
+        mov rax, 11
+        mov rdi, [rbp-16]
+        mov rsi, [rbp-8]
+        syscall
+        mov [rbp-8], rax
+    }
+    return n
+end
+
+func realloc(p: int, n: int) -> int
+    if n <= 0
+        n = 1
+    end
+    if p == 0
+        var r: int = cgMmapAnon(n + 16)
+        if r < 0
+            return 0
+        end
+        poke(r + 0, n + 16)
+        poke(r + 8, n)
+        return r + 16
+    end
+    var pay: int = peek(p - 8)
+    if n <= pay
+        return p
+    end
+    var q: int = realloc(0, n)
+    if q == 0
+        return 0
+    end
+    var i: int = 0
+    while i < pay
+        poke8(q + i, peek8(p + i))
+        i = i + 1
+    end
+    cgMunmap(p - 16, peek(p - 16))
+    return q
+end
 
 # emitted machine code (grows, owned by cgEnsure)
 var cgCode: int = 0
@@ -2412,7 +2470,12 @@ func cgPushElfImport(pos: int, name: int, soname: int)
     # отсюда кто-то снова пушит импорт — это регрессия, а не «транзиент».
     # Исключение — cgHarnessImportParity: whole-TU прогон _cgemit.z
     # накручивает счётчик, чтобы entry шёл через exit-via-libc как в C++.
-    if cgHarnessImportParity == 0
+    #
+    # Исключение 2 — C/C++ mix (src/cg_mix.z): смешанные объекты ЛЕГИТИМНО
+    # импортируют libc — это ровно то, что C++-эталон делает для --cc
+    # (DT_NEEDED + PT_INTERP собирает buildELF из этого списка). Директива
+    # запрещает динамику ЧИСТЫМ .z-программам (cgMixHasAny там всегда 0).
+    if cgHarnessImportParity == 0 && cgMixHasAny == 0
         cgErrSet("import forbidden (syscall-only directive): generated images must stay static (phnum=2, no PT_INTERP/PT_DYNAMIC)")
     end
     if cgElfImpN < CG_FIX_MAX
