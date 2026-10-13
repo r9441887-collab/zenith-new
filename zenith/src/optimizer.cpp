@@ -290,6 +290,10 @@ OptResult Optimizer::optimize(Program& prog, OptLevel packed, bool allowPow2Div)
         if (axisHas(7, 2)) cleanupIfShapes(prog, result);
         if (axisHas(7, 2)) deadStoreElimination(prog, result);
         if (axisHas(7, 2)) booleanSimplify(prog, result);
+        if (axisHas(7, 1)) microPass(prog, result, 0);   // identityArith
+        if (axisHas(7, 1)) microPass(prog, result, 1);   // doubleUnary
+        if (axisHas(4, 2)) microPass(prog, result, 3);   // selfLogical
+        if (axisHas(2, 2)) microPass(prog, result, 2);   // normConstArith
         if (axisHas(2, 1)) canonicalCmp(prog, result);
         if (axisHas(2, 2)) pullPow2Products(prog, result);
         if (axisHas(6, 2)) mergeNestedIfs(prog, result);
@@ -2452,5 +2456,215 @@ void Optimizer::shiftCompose(Program& prog, OptResult& result) {
         if (f->isExtern) continue;
         collectLocalKinds(*f);
         newPassBlock(*this, tx, f->body, result);
+    }
+}
+
+static bool exprEqualZ(Expr* a, Expr* b);
+static void walkMicroExpr(Optimizer& opt, std::unique_ptr<Expr>& e, OptResult& result, int mode);
+
+// ====================================================================
+// МЕЛКИЕ ОПТИМИЗАЦИИ (2 на ось) — зеркало selfhost/opt.z.
+// Все — только переписывания выражений (без клонирования узлов: выживший
+// ребёнок ПЕРЕМЕЩАЕТСЯ из unique_ptr, второй operand не нужен), поэтому
+// паритет с .z-бэкомдом воспроизводим один-в-один.
+// ====================================================================
+
+static void walkMicroExpr(Optimizer& opt, std::unique_ptr<Expr>& e, OptResult& result, int mode);
+
+// mode 0: identityArith — нейтральные элементы
+// mode 1: doubleUnary    — двойные унарные
+// mode 2: normConstArith — нормализация отрицательных констант
+// mode 3: selfLogical    — самосвязки x&&x->x и т.п.
+static void microRewrite(Optimizer& opt, std::unique_ptr<Expr>& e, OptResult& result, int mode) {
+    auto b = dynamic_cast<BinaryExpr*>(e.get());
+    if (!b) return;
+    int64_t rv = 0, lv = 0;
+    bool rC = opt.exprIsConstInt(b->right.get(), rv);
+    bool lC = opt.exprIsConstInt(b->left.get(), lv);
+    const std::string& op = b->op;
+    if (mode == 0) {
+        if (!opt.exprDefinitelyInt(b->left.get()) || !opt.exprDefinitelyInt(b->right.get())) return;
+        if (rC) {
+            if ((op == "+" || op == "-" || op == "|" || op == "^" || op == "<<" || op == ">>") && rv == 0) {
+                std::unique_ptr<Expr> keep = std::move(b->left);
+                e = std::move(keep); result.removedStatements++; return;
+            }
+            if ((op == "*" || op == "/") && rv == 1) {
+                std::unique_ptr<Expr> keep = std::move(b->left);
+                e = std::move(keep); result.removedStatements++; return;
+            }
+            if (op == "&" && rv == -1) {
+                std::unique_ptr<Expr> keep = std::move(b->left);
+                e = std::move(keep); result.removedStatements++; return;
+            }
+            if ((op == "*" || op == "&" || op == "<<" || op == ">>") && rv == 0
+                && !opt.exprMayHaveSideEffects(b->left.get())) {
+                e = makeNum(0); result.removedStatements++; return;
+            }
+            if (op == "|" && rv == -1 && !opt.exprMayHaveSideEffects(b->left.get())) {
+                e = makeNum(-1); result.removedStatements++; return;
+            }
+            if ((op == "%" || op == "//") && rv == 1 && !opt.exprMayHaveSideEffects(b->left.get())) {
+                e = makeNum(0); result.removedStatements++; return;
+            }
+        }
+        if (lC) {
+            if ((op == "+" || op == "|" || op == "^") && lv == 0) {
+                std::unique_ptr<Expr> keep = std::move(b->right);
+                e = std::move(keep); result.removedStatements++; return;
+            }
+            if (op == "*" && lv == 1) {
+                std::unique_ptr<Expr> keep = std::move(b->right);
+                e = std::move(keep); result.removedStatements++; return;
+            }
+            if (op == "&" && lv == -1) {
+                std::unique_ptr<Expr> keep = std::move(b->right);
+                e = std::move(keep); result.removedStatements++; return;
+            }
+            if ((op == "*" || op == "&") && lv == 0 && !opt.exprMayHaveSideEffects(b->right.get())) {
+                e = makeNum(0); result.removedStatements++; return;
+            }
+            if (op == "|" && lv == -1 && !opt.exprMayHaveSideEffects(b->right.get())) {
+                e = makeNum(-1); result.removedStatements++; return;
+            }
+        }
+        return;
+    }
+    if (mode == 2) {
+        if (!opt.exprDefinitelyInt(b->left.get()) || !opt.exprDefinitelyInt(b->right.get())) return;
+        if (op == "*" && rC && rv == -1 && !opt.exprMayHaveSideEffects(b->left.get())) {
+            std::unique_ptr<Expr> keep = std::move(b->left);
+            auto neg = makeUnary("-", std::move(keep));
+            e = std::move(neg); result.strengthReduced++; return;
+        }
+        if (op == "*" && lC && lv == -1 && !opt.exprMayHaveSideEffects(b->right.get())) {
+            std::unique_ptr<Expr> keep = std::move(b->right);
+            auto neg = makeUnary("-", std::move(keep));
+            e = std::move(neg); result.strengthReduced++; return;
+        }
+        if (op == "-" && rC && rv < 0) {
+            std::unique_ptr<Expr> keep = std::move(b->left);
+            auto sum = makeBinary("+", std::move(keep), makeNum(-rv));
+            e = std::move(sum); result.strengthReduced++; return;
+        }
+        if (op == "+" && rC && rv < 0) {
+            std::unique_ptr<Expr> keep = std::move(b->left);
+            auto dif = makeBinary("-", std::move(keep), makeNum(-rv));
+            e = std::move(dif); result.strengthReduced++; return;
+        }
+        return;
+    }
+    if (mode == 3) {
+        if (!(op == "&&" || op == "||" || op == "&" || op == "|" || op == "^" || op == "==" || op == "!=")) return;
+        if (!exprEqualZ(b->left.get(), b->right.get())) return;
+        if (opt.exprMayHaveSideEffects(b->left.get())) return;
+        if (op == "&&" || op == "||" || op == "&" || op == "|") {
+            std::unique_ptr<Expr> keep = std::move(b->left);
+            e = std::move(keep); result.removedStatements++; return;
+        }
+        if (op == "^") { e = makeNum(0); result.removedStatements++; return; }
+        if (op == "==") { e = makeNum(1); result.removedStatements++; return; }
+        if (op == "!=") { e = makeNum(0); result.removedStatements++; return; }
+    }
+}
+
+static void walkMicroExpr(Optimizer& opt, std::unique_ptr<Expr>& e, OptResult& result, int mode) {
+    if (!e) return;
+    if (auto b = dynamic_cast<BinaryExpr*>(e.get())) {
+        walkMicroExpr(opt, b->left, result, mode);
+        walkMicroExpr(opt, b->right, result, mode);
+    } else if (auto u = dynamic_cast<UnaryExpr*>(e.get())) {
+        walkMicroExpr(opt, u->operand, result, mode);
+        if (mode == 1) {
+            auto in = dynamic_cast<UnaryExpr*>(u->operand.get());
+            if (in && in->op == u->op && (u->op == "!" || u->op == "~")) {
+                std::unique_ptr<Expr> keep = std::move(in->operand);
+                e = std::move(keep); result.removedStatements++; return;
+            }
+            if (in && u->op == "-" && in->op == "-" &&
+                !opt.exprMayHaveSideEffects(in->operand.get())) {
+                std::unique_ptr<Expr> keep = std::move(in->operand);
+                e = std::move(keep); result.removedStatements++; return;
+            }
+        }
+        return;
+    } else if (auto c = dynamic_cast<CallExpr*>(e.get())) {
+        walkMicroExpr(opt, c->receiver, result, mode);
+        for (auto& a : c->args) walkMicroExpr(opt, a, result, mode);
+        return;
+    } else if (auto arr = dynamic_cast<ArrayAccessExpr*>(e.get())) {
+        walkMicroExpr(opt, arr->array, result, mode);
+        walkMicroExpr(opt, arr->index, result, mode);
+        return;
+    } else if (auto m = dynamic_cast<MemberExpr*>(e.get())) {
+        walkMicroExpr(opt, m->object, result, mode);
+        return;
+    } else if (auto d = dynamic_cast<DerefExpr*>(e.get())) {
+        walkMicroExpr(opt, d->ptr, result, mode);
+        return;
+    } else if (auto a = dynamic_cast<AddressOfExpr*>(e.get())) {
+        walkMicroExpr(opt, a->target, result, mode);
+        return;
+    }
+    microRewrite(opt, e, result, mode);
+}
+
+static void microBlock(Optimizer& opt, ExprTx& tx, Block& block, OptResult& result, int mode) {
+    std::function<void(Stmt*)> stmt = [&](Stmt* s) {
+        if (!s) return;
+        if (auto vd = dynamic_cast<VarDecl*>(s)) tx(opt, vd->init, result);
+        else if (auto rt = dynamic_cast<ReturnStmt*>(s)) tx(opt, rt->value, result);
+        else if (auto es = dynamic_cast<ExprStmt*>(s)) tx(opt, es->expr, result);
+        else if (auto as = dynamic_cast<AssignStmt*>(s)) {
+            tx(opt, as->indexExpr, result);
+            tx(opt, as->value, result);
+        } else if (auto pa = dynamic_cast<PtrAssignStmt*>(s)) {
+            tx(opt, pa->ptr, result);
+            tx(opt, pa->value, result);
+        }
+        forEachNestedBlock(s, [&](Block& b) {
+            for (auto& inner : b.stmts) stmt(inner.get());
+        });
+    };
+    for (auto& s : block.stmts) stmt(s.get());
+    (void)mode;
+}
+
+// структурное равенство выражений (зеркало oSame из selfhost/opt.z)
+static bool exprEqualZ(Expr* a, Expr* b) {
+    if (!a || !b) return a == b;
+    if (auto* x = dynamic_cast<NumberExpr*>(a)) {
+        auto* y = dynamic_cast<NumberExpr*>(b);
+        return y && x->value == y->value;
+    }
+    if (auto* x = dynamic_cast<IdentExpr*>(a)) {
+        auto* y = dynamic_cast<IdentExpr*>(b);
+        return y && x->name == y->name;
+    }
+    if (auto* x = dynamic_cast<StringExpr*>(a)) {
+        auto* y = dynamic_cast<StringExpr*>(b);
+        return y && x->value == y->value;
+    }
+    if (auto* x = dynamic_cast<BinaryExpr*>(a)) {
+        auto* y = dynamic_cast<BinaryExpr*>(b);
+        return y && x->op == y->op && exprEqualZ(x->left.get(), y->left.get())
+                          && exprEqualZ(x->right.get(), y->right.get());
+    }
+    if (auto* x = dynamic_cast<UnaryExpr*>(a)) {
+        auto* y = dynamic_cast<UnaryExpr*>(b);
+        return y && x->op == y->op && exprEqualZ(x->operand.get(), y->operand.get());
+    }
+    return false;
+}
+
+void Optimizer::microPass(Program& prog, OptResult& result, int mode) {
+    ExprTx tx = [mode](Optimizer& opt, std::unique_ptr<Expr>& e, OptResult& r) {
+        walkMicroExpr(opt, e, r, mode);
+    };
+    for (auto& g : prog.globals) tx(*this, g->init, result);
+    for (auto& f : prog.functions) {
+        if (f->isExtern) continue;
+        collectLocalKinds(*f);
+        microBlock(*this, tx, f->body, result, mode);
     }
 }

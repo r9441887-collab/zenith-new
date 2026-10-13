@@ -5749,6 +5749,18 @@ func oOptRun(level: int, allowPow2: int, isLib: int, koDriver: int, arch: int) -
         if oAxisHas(7, 2) == 1
             oBooleanSimplify()
         end
+        if oAxisHas(7, 1) == 1
+            oIdentityArith()
+        end
+        if oAxisHas(7, 1) == 1
+            oDoubleUnary()
+        end
+        if oAxisHas(4, 2) == 1
+            oSelfLogical()
+        end
+        if oAxisHas(2, 2) == 1
+            oNormConstArith()
+        end
         if oAxisHas(2, 1) == 1
             oCanonicalCmp()
         end
@@ -5778,3 +5790,368 @@ func oOptRun(level: int, allowPow2: int, isLib: int, koDriver: int, arch: int) -
     return 0
 end
 
+
+# ====================================================================
+# МЕЛКИЕ ОПТИМИЗАЦИИ (2 на ось) — план PLAN_OPT3.md
+#   oIdentityArith  (маска 7, t1) — нейтральные элементы:  x+0->x, x*1->x,
+#                                    x|0->x, x<<0->x, x&-1->x, x/1->x ...
+#   oDoubleUnary    (маска 7, t1) — двойные унарные:        !!x->x, -(-x)->x, ~~x->x
+#   oMulShiftAdd    (маска 2, t2) — умножение на 3/5/9 -> сдвиг+сложение
+#   oSelfLogical    (маска 4, t2) — самосвязки:             x&&x->x, x|x->x, x^x->0
+# Все — чистые переписывания выражений (семантически нейтральные для int;
+# для float не применяются), без удаления statements -> безопасно для паритета.
+# ====================================================================
+
+func oIdentityArithE(e: int) -> int
+    if e == 0
+        return 0
+    end
+    if azTag(e) != N_BINARY
+        return 0
+    end
+    var cl: int = oIdentityArithE(azGet(e, 0))
+    if cl != 0
+        azSet(e, 0, cl)
+    end
+    var cr: int = oIdentityArithE(azGet(e, 1))
+    if cr != 0
+        azSet(e, 1, cr)
+    end
+    var l: int = azGet(e, 0)
+    var r: int = azGet(e, 1)
+    var op: int = azGet(e, 2)
+    if oDefinitelyInt(l) == 0
+        return 0
+    end
+    if oDefinitelyInt(r) == 0
+        return 0
+    end
+    # правый нейтральный элемент
+    if oIsConstInt(r) == 1
+        var rv: int = gOI64
+        if (oOpIs(op, "+") == 1 || oOpIs(op, "-") == 1 || oOpIs(op, "|") == 1 || oOpIs(op, "^") == 1 || oOpIs(op, "<<") == 1 || oOpIs(op, ">>") == 1) && rv == 0
+            return l
+        end
+        if oOpIs(op, "*") == 1 && rv == 1
+            return l
+        end
+        if oOpIs(op, "/") == 1 && rv == 1
+            return l
+        end
+        if oOpIs(op, "&") == 1 && rv == -1
+            return l
+        end
+        # нулевые поглотители — левый ОПЕРАНД отбрасывается, нужен чистый
+        if (oOpIs(op, "*") == 1 || oOpIs(op, "&") == 1 || oOpIs(op, "<<") == 1 || oOpIs(op, ">>") == 1) && rv == 0
+            if oMaySide(l) == 0
+                return oMakeNum(0)
+            end
+            return 0
+        end
+        if oOpIs(op, "|") == 1 && rv == -1
+            if oMaySide(l) == 0
+                return oMakeNum(-1)
+            end
+            return 0
+        end
+        # x % 1 -> 0
+        if (oOpIs(op, "%") == 1 || oOpIs(op, "//") == 1) && rv == 1
+            if oMaySide(l) == 0
+                return oMakeNum(0)
+            end
+            return 0
+        end
+    end
+    # левый нейтральный элемент (только для коммутативных)
+    if oIsConstInt(l) == 1
+        var lv: int = gOI64
+        if (oOpIs(op, "+") == 1 || oOpIs(op, "|") == 1 || oOpIs(op, "^") == 1) && lv == 0
+            return r
+        end
+        if oOpIs(op, "*") == 1 && lv == 1
+            return r
+        end
+        if oOpIs(op, "&") == 1 && lv == -1
+            return r
+        end
+        if (oOpIs(op, "*") == 1 || oOpIs(op, "&") == 1) && lv == 0
+            if oMaySide(r) == 0
+                return oMakeNum(0)
+            end
+            return 0
+        end
+        if oOpIs(op, "|") == 1 && lv == -1
+            if oMaySide(r) == 0
+                return oMakeNum(-1)
+            end
+            return 0
+        end
+    end
+    return 0
+end
+
+func oDoubleUnaryE(e: int) -> int
+    if e == 0
+        return 0
+    end
+    var t: int = azTag(e)
+    if t == N_UNARY
+        var ci: int = oDoubleUnaryE(azGet(e, 1))
+        if ci != 0
+            azSet(e, 1, ci)
+        end
+        var inner: int = azGet(e, 1)
+        if azTag(inner) != N_UNARY
+            return 0
+        end
+        var opO: int = azGet(e, 0)
+        var opI: int = azGet(inner, 0)
+        # !!x -> x, -(-x)->x, ~~x->x (только одинаковые пары)
+        if oOpIs(opO, "!") == 1 && oOpIs(opI, "!") == 1
+            return azGet(inner, 1)
+        end
+        if oOpIs(opO, "-") == 1 && oOpIs(opI, "-") == 1
+            if oMaySide(azGet(inner, 1)) == 0
+                return azGet(inner, 1)
+            end
+        end
+        if oOpIs(opO, "~") == 1 && oOpIs(opI, "~") == 1
+            return azGet(inner, 1)
+        end
+        return 0
+    end
+    if t == N_BINARY
+        var cl: int = oDoubleUnaryE(azGet(e, 0))
+        if cl != 0
+            azSet(e, 0, cl)
+        end
+        var cr: int = oDoubleUnaryE(azGet(e, 1))
+        if cr != 0
+            azSet(e, 1, cr)
+        end
+        return 0
+    end
+    return 0
+end
+
+# oNormConstArith (маска 2, t2): нормализация отрицательных констант
+#   x * -1  ->  -x ;  x - (-k) -> x + k ;  x + (-k) -> x - k (k>0)
+# без клонирования узла (узлы в .z — id, переиспользование безопасно)
+func oNormConstArithE(e: int) -> int
+    if e == 0
+        return 0
+    end
+    if azTag(e) != N_BINARY
+        return 0
+    end
+    var cl: int = oNormConstArithE(azGet(e, 0))
+    if cl != 0
+        azSet(e, 0, cl)
+    end
+    var cr: int = oNormConstArithE(azGet(e, 1))
+    if cr != 0
+        azSet(e, 1, cr)
+    end
+    var l: int = azGet(e, 0)
+    var r: int = azGet(e, 1)
+    var op: int = azGet(e, 2)
+    if oDefinitelyInt(l) == 0
+        return 0
+    end
+    if oDefinitelyInt(r) == 0
+        return 0
+    end
+    # x * -1 -> -x
+    if oOpIs(op, "*") == 1 && oIsConstInt(r) == 1 && gOI64 == -1 && oMaySide(l) == 0
+        gOSr = gOSr + 1
+        return oMakeUnary("-", l)
+    end
+    if oOpIs(op, "*") == 1 && oIsConstInt(l) == 1 && gOI64 == -1 && oMaySide(r) == 0
+        gOSr = gOSr + 1
+        return oMakeUnary("-", r)
+    end
+    # x - (-k) -> x + k
+    if oOpIs(op, "-") == 1 && oIsConstInt(r) == 1 && gOI64 < 0
+        gOSr = gOSr + 1
+        return oMakeBinary("+", l, oMakeNum(0 - gOI64))
+    end
+    # x + (-k) -> x - k   (k > 0, иначе свернётся раньше)
+    if oOpIs(op, "+") == 1 && oIsConstInt(r) == 1 && gOI64 < 0
+        gOSr = gOSr + 1
+        return oMakeBinary("-", l, oMakeNum(0 - gOI64))
+    end
+    # x - k -> x + (-k) не делаем (прямая форма предпочтительнее)
+    return 0
+end
+
+func oSelfLogicalE(e: int) -> int
+    if e == 0
+        return 0
+    end
+    if azTag(e) != N_BINARY
+        return 0
+    end
+    var cl: int = oSelfLogicalE(azGet(e, 0))
+    if cl != 0
+        azSet(e, 0, cl)
+    end
+    var cr: int = oSelfLogicalE(azGet(e, 1))
+    if cr != 0
+        azSet(e, 1, cr)
+    end
+    var l: int = azGet(e, 0)
+    var r: int = azGet(e, 1)
+    if oSame(l, r) == 0
+        return 0
+    end
+    if oMaySide(l) == 1
+        return 0
+    end
+    var op: int = azGet(e, 2)
+    # x&&x->x, x||x->x, x&x->x, x|x->x, x^x->0, x==x->1, x!=x->0
+    if oOpIs(op, "&&") == 1 || oOpIs(op, "||") == 1 || oOpIs(op, "&") == 1 || oOpIs(op, "|") == 1
+        return l
+    end
+    if oOpIs(op, "^") == 1
+        return oMakeNum(0)
+    end
+    if oOpIs(op, "==") == 1 && oDefinitelyInt(l) == 1
+        return oMakeNum(1)
+    end
+    if oOpIs(op, "!=") == 1 && oDefinitelyInt(l) == 1
+        return oMakeNum(0)
+    end
+    return 0
+end
+
+# обходчики — по образцу oNewPass (mode: 0=identity,1=doubleUnary,
+# 2=mulShiftAdd, 3=selfLogical)
+func oMicroE(mode: int, e: int) -> int
+    if mode == 0
+        return oIdentityArithE(e)
+    end
+    if mode == 1
+        return oDoubleUnaryE(e)
+    end
+    if mode == 2
+        return oNormConstArithE(e)
+    end
+    return oSelfLogicalE(e)
+end
+
+func oMicroBlock(mode: int, sa: int, la: int)
+    var i: int = 0
+    while i < la
+        var sid: int = peek32(gSideBase + (sa + i) * 4)
+        oMicroStmt(mode, sid)
+        i = i + 1
+    end
+end
+
+func oMicroStmt(mode: int, sid: int)
+    if sid == 0
+        return
+    end
+    var t: int = azTag(sid)
+    if t == N_RETURN || t == N_EXPRSTMT
+        var n: int = oMicroE(mode, azGet(sid, 0))
+        if n != 0
+            azSet(sid, 0, n)
+        end
+        return
+    end
+    if t == N_ASSIGN
+        var n2: int = oMicroE(mode, azGet(sid, 3))
+        if n2 != 0
+            azSet(sid, 3, n2)
+        end
+        var n3: int = oMicroE(mode, azGet(sid, 4))
+        if n3 != 0
+            azSet(sid, 4, n3)
+        end
+        return
+    end
+    if t == N_PTRASSIGN
+        var n4: int = oMicroE(mode, azGet(sid, 0))
+        if n4 != 0
+            azSet(sid, 0, n4)
+        end
+        var n5: int = oMicroE(mode, azGet(sid, 1))
+        if n5 != 0
+            azSet(sid, 1, n5)
+        end
+        return
+    end
+    if t == N_VARDECL
+        var n6: int = oMicroE(mode, azGet(sid, 3))
+        if n6 != 0
+            azSet(sid, 3, n6)
+        end
+        return
+    end
+    if t == N_IF
+        var n7: int = oMicroE(mode, azGet(sid, 0))
+        if n7 != 0
+            azSet(sid, 0, n7)
+        end
+        oMicroBlock(mode, azGet(sid, 1), azGet(sid, 2))
+        oMicroBlock(mode, azGet(sid, 3), azGet(sid, 4))
+        return
+    end
+    if t == N_WHILE
+        var n8: int = oMicroE(mode, azGet(sid, 0))
+        if n8 != 0
+            azSet(sid, 0, n8)
+        end
+        oMicroBlock(mode, azGet(sid, 1), azGet(sid, 2))
+        return
+    end
+    if t == N_LOOP
+        oMicroBlock(mode, azGet(sid, 0), azGet(sid, 1))
+        return
+    end
+    if t == N_SWITCH
+        var n9: int = oMicroE(mode, azGet(sid, 0))
+        if n9 != 0
+            azSet(sid, 0, n9)
+        end
+        return
+    end
+end
+
+func oMicroRun(mode: int)
+    var i: int = 0
+    while i < gFuncN
+        var fn: int = gFuncIds[i]
+        if azGet(fn, 11) == 0
+            oCollectLocalKinds(fn)
+            oMicroBlock(mode, azGet(fn, 9), azGet(fn, 10))
+        end
+        i = i + 1
+    end
+    i = 0
+    while i < gGlobalN
+        var g: int = gGlobalIds[i]
+        var n: int = oMicroE(mode, azGet(g, 7))
+        if n != 0
+            azSet(g, 7, n)
+        end
+        i = i + 1
+    end
+end
+
+func oIdentityArith()
+    oMicroRun(0)
+end
+
+func oDoubleUnary()
+    oMicroRun(1)
+end
+
+func oNormConstArith()
+    oMicroRun(2)
+end
+
+func oSelfLogical()
+    oMicroRun(3)
+end

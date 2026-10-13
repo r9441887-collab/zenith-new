@@ -147,6 +147,9 @@ private:
     // новые проходы трёхосевой модели (маска 7 tier2 / маска 2 tier3)
     void booleanSimplify(Program& prog, OptResult& result);
     void shiftCompose(Program& prog, OptResult& result);
+    // мелкие оптимизации (2 на ось): mode 0=identityArith,1=doubleUnary,
+    // 2=normConstArith,3=selfLogical
+    void microPass(Program& prog, OptResult& result, int mode);
     void collectLocalReads(Stmt* stmt, const std::unordered_set<std::string>& locals,
                            std::unordered_set<std::string>& reads);
     void collectLocalReadsExpr(Expr* expr, const std::unordered_set<std::string>& locals,
