@@ -186,6 +186,15 @@ func mOptimize(blob: int, r: int, s: int, d: int, allowPow2: int) -> int
         mOptWarn(i)
         i = i + 1
     end
+    # oOptRun правит in-memory AST (gNodeBase/gSideBase + top-level окна через
+    # oDce), но ZAST-блоб для кодогена сериализовался ДО оптимизации (azBuild в
+    # parseRun). Пересериализуем без пересборки окон — иначе selfhost-бэкенд
+    # игнорирует все оптимизации opt.z (блок выдавал --no-opt-размер).
+    if azSerialize() == 0
+        eprintln("Error: AST too large after optimization")
+        return 1
+    end
+    gProgLen = azOutLen()
     return 0
 end
 

@@ -1488,163 +1488,169 @@ func azPutIdList @1657 extern=0 dll="" ret=int params=[n:int,get:int]
  expr (call azListEnd rec=- args=[] virt=0) @1681
  return (num 1) @1682
 end
-func azBuild @1685 extern=0 dll="" ret=int params=[]
- expr (call azPutIdList rec=- args=[(id gFuncN),(num 0)] virt=0) @1687
- assign gH[(id H_FUNCS)] = (id gLStart) @1688
- assign gH[(bin + (id H_FUNCS) (num 1) p=0)] = (id gLLen) @1689
- expr (call azPutIdList rec=- args=[(id gGlobalN),(num 1)] virt=0) @1690
- assign gH[(id H_GLOBALS)] = (id gLStart) @1691
- assign gH[(bin + (id H_GLOBALS) (num 1) p=0)] = (id gLLen) @1692
- expr (call azPutIdList rec=- args=[(id gStructN),(num 2)] virt=0) @1693
- assign gH[(id H_STRUCTS)] = (id gLStart) @1694
- assign gH[(bin + (id H_STRUCTS) (num 1) p=0)] = (id gLLen) @1695
- expr (call azPutIdList rec=- args=[(id gClassN),(num 3)] virt=0) @1696
- assign gH[(id H_CLASSES)] = (id gLStart) @1697
- assign gH[(bin + (id H_CLASSES) (num 1) p=0)] = (id gLLen) @1698
- expr (call azPutIdList rec=- args=[(id gIfaceN),(num 4)] virt=0) @1699
- assign gH[(id H_IFACES)] = (id gLStart) @1700
- assign gH[(bin + (id H_IFACES) (num 1) p=0)] = (id gLLen) @1701
- expr (call azListBegin rec=- args=[] virt=0) @1703
- var i: int = (num 0) array=0 const=0 @1704
- while (bin < (id i) (id gImportN) p=0) @1705
-  expr (call azListPush rec=- args=[(arr (id gImportA) (id i))] virt=0) @1706
-  expr (call azListPush rec=- args=[(arr (id gImportB) (id i))] virt=0) @1707
-  assign i = (bin + (id i) (num 1) p=0) @1708
+func azBuildWindows @1687 extern=0 dll="" ret=void params=[]
+ expr (call azPutIdList rec=- args=[(id gFuncN),(num 0)] virt=0) @1688
+ assign gH[(id H_FUNCS)] = (id gLStart) @1689
+ assign gH[(bin + (id H_FUNCS) (num 1) p=0)] = (id gLLen) @1690
+ expr (call azPutIdList rec=- args=[(id gGlobalN),(num 1)] virt=0) @1691
+ assign gH[(id H_GLOBALS)] = (id gLStart) @1692
+ assign gH[(bin + (id H_GLOBALS) (num 1) p=0)] = (id gLLen) @1693
+ expr (call azPutIdList rec=- args=[(id gStructN),(num 2)] virt=0) @1694
+ assign gH[(id H_STRUCTS)] = (id gLStart) @1695
+ assign gH[(bin + (id H_STRUCTS) (num 1) p=0)] = (id gLLen) @1696
+ expr (call azPutIdList rec=- args=[(id gClassN),(num 3)] virt=0) @1697
+ assign gH[(id H_CLASSES)] = (id gLStart) @1698
+ assign gH[(bin + (id H_CLASSES) (num 1) p=0)] = (id gLLen) @1699
+ expr (call azPutIdList rec=- args=[(id gIfaceN),(num 4)] virt=0) @1700
+ assign gH[(id H_IFACES)] = (id gLStart) @1701
+ assign gH[(bin + (id H_IFACES) (num 1) p=0)] = (id gLLen) @1702
+ expr (call azListBegin rec=- args=[] virt=0) @1704
+ var i: int = (num 0) array=0 const=0 @1705
+ while (bin < (id i) (id gImportN) p=0) @1706
+  expr (call azListPush rec=- args=[(arr (id gImportA) (id i))] virt=0) @1707
+  expr (call azListPush rec=- args=[(arr (id gImportB) (id i))] virt=0) @1708
+  assign i = (bin + (id i) (num 1) p=0) @1709
  end
- expr (call azListEnd rec=- args=[] virt=0) @1710
- assign gH[(id H_IMPORTS)] = (id gLStart) @1711
- assign gH[(bin + (id H_IMPORTS) (num 1) p=0)] = (id gLLen) @1712
- expr (call azListBegin rec=- args=[] virt=0) @1714
- assign i = (num 0) @1715
- while (bin < (id i) (id gClassIdN) p=0) @1716
-  expr (call azListPush rec=- args=[(arr (id gClassIdName) (id i))] virt=0) @1717
-  expr (call azListPush rec=- args=[(arr (id gClassIdVal) (id i))] virt=0) @1718
-  assign i = (bin + (id i) (num 1) p=0) @1719
+ expr (call azListEnd rec=- args=[] virt=0) @1711
+ assign gH[(id H_IMPORTS)] = (id gLStart) @1712
+ assign gH[(bin + (id H_IMPORTS) (num 1) p=0)] = (id gLLen) @1713
+ expr (call azListBegin rec=- args=[] virt=0) @1715
+ assign i = (num 0) @1716
+ while (bin < (id i) (id gClassIdN) p=0) @1717
+  expr (call azListPush rec=- args=[(arr (id gClassIdName) (id i))] virt=0) @1718
+  expr (call azListPush rec=- args=[(arr (id gClassIdVal) (id i))] virt=0) @1719
+  assign i = (bin + (id i) (num 1) p=0) @1720
  end
- expr (call azListEnd rec=- args=[] virt=0) @1721
- assign gH[(id H_CLASSIDS)] = (id gLStart) @1722
- assign gH[(bin + (id H_CLASSIDS) (num 1) p=0)] = (id gLLen) @1723
- assign gH[(id H_NODECOUNT)] = (id gNodeCount) @1725
- assign gH[(id H_STRBYTES)] = (id gStrUsed) @1726
- assign gH[(id H_SIDEWORDS)] = (id gSideUsed) @1727
- assign gH[(id H_SIGBYTES)] = (id gSigUsed) @1728
- var hdr: int = (bin * (id H_SIZE) (num 4) p=0) array=0 const=0 @1731
- var nodes: int = (bin * (bin * (id gNodeCount) (id NZ) p=0) (num 4) p=0) array=0 const=0 @1732
- var side: int = (bin * (id gSideUsed) (num 4) p=0) array=0 const=0 @1733
- var total: int = (bin + (bin + (bin + (bin + (id hdr) (id nodes) p=0) (id gStrUsed) p=0) (id side) p=0) (id gSigUsed) p=0) array=0 const=0 @1734
- var p: int = (call alloc rec=- args=[(id total)] virt=0) array=0 const=0 @1735
- if (bin == (id p) (num 0) p=0) @1736
-  assign gAstFull = (num 1) @1737
-  return (num 0) @1738
- end
- var i8: int = (num 0) array=0 const=0 @1740
- while (bin < (id i8) (id H_SIZE) p=0) @1741
-  expr (call poke32 rec=- args=[(bin + (id p) (bin * (id i8) (num 4) p=0) p=0),(arr (id gH) (id i8))] virt=0) @1742
-  assign i8 = (bin + (id i8) (num 1) p=0) @1743
- end
- var off: int = (id hdr) array=0 const=0 @1745
- var j: int = (num 0) array=0 const=0 @1746
- while (bin < (id j) (id nodes) p=0) @1747
-  expr (call poke8 rec=- args=[(bin + (bin + (id p) (id off) p=0) (id j) p=0),(call peek8 rec=- args=[(bin + (id gNodeBase) (id j) p=0)] virt=0)] virt=0) @1748
-  assign j = (bin + (id j) (num 1) p=0) @1749
- end
- assign off = (bin + (id off) (id nodes) p=0) @1751
- assign j = (num 0) @1752
- while (bin < (id j) (id gStrUsed) p=0) @1753
-  expr (call poke8 rec=- args=[(bin + (bin + (id p) (id off) p=0) (id j) p=0),(call peek8 rec=- args=[(bin + (id gStrBase) (id j) p=0)] virt=0)] virt=0) @1754
-  assign j = (bin + (id j) (num 1) p=0) @1755
- end
- assign off = (bin + (id off) (id gStrUsed) p=0) @1757
- assign j = (num 0) @1758
- while (bin < (id j) (id side) p=0) @1759
-  expr (call poke8 rec=- args=[(bin + (bin + (id p) (id off) p=0) (id j) p=0),(call peek8 rec=- args=[(bin + (id gSideBase) (id j) p=0)] virt=0)] virt=0) @1760
-  assign j = (bin + (id j) (num 1) p=0) @1761
- end
- assign off = (bin + (id off) (id side) p=0) @1763
- assign j = (num 0) @1764
- while (bin < (id j) (id gSigUsed) p=0) @1765
-  expr (call poke8 rec=- args=[(bin + (bin + (id p) (id off) p=0) (id j) p=0),(call peek8 rec=- args=[(bin + (id gSigBase) (id j) p=0)] virt=0)] virt=0) @1766
-  assign j = (bin + (id j) (num 1) p=0) @1767
- end
- assign gOutPtr = (id p) @1770
- assign gOutLen = (id total) @1771
- return (num 1) @1772
+ expr (call azListEnd rec=- args=[] virt=0) @1722
+ assign gH[(id H_CLASSIDS)] = (id gLStart) @1723
+ assign gH[(bin + (id H_CLASSIDS) (num 1) p=0)] = (id gLLen) @1724
 end
-func azOutPtr @1775 extern=0 dll="" ret=int params=[]
- return (id gOutPtr) @1776
+func azSerialize @1732 extern=0 dll="" ret=int params=[]
+ assign gH[(id H_NODECOUNT)] = (id gNodeCount) @1733
+ assign gH[(id H_STRBYTES)] = (id gStrUsed) @1734
+ assign gH[(id H_SIDEWORDS)] = (id gSideUsed) @1735
+ assign gH[(id H_SIGBYTES)] = (id gSigUsed) @1736
+ var hdr: int = (bin * (id H_SIZE) (num 4) p=0) array=0 const=0 @1739
+ var nodes: int = (bin * (bin * (id gNodeCount) (id NZ) p=0) (num 4) p=0) array=0 const=0 @1740
+ var side: int = (bin * (id gSideUsed) (num 4) p=0) array=0 const=0 @1741
+ var total: int = (bin + (bin + (bin + (bin + (id hdr) (id nodes) p=0) (id gStrUsed) p=0) (id side) p=0) (id gSigUsed) p=0) array=0 const=0 @1742
+ var p: int = (call alloc rec=- args=[(id total)] virt=0) array=0 const=0 @1743
+ if (bin == (id p) (num 0) p=0) @1744
+  assign gAstFull = (num 1) @1745
+  return (num 0) @1746
+ end
+ var i8: int = (num 0) array=0 const=0 @1748
+ while (bin < (id i8) (id H_SIZE) p=0) @1749
+  expr (call poke32 rec=- args=[(bin + (id p) (bin * (id i8) (num 4) p=0) p=0),(arr (id gH) (id i8))] virt=0) @1750
+  assign i8 = (bin + (id i8) (num 1) p=0) @1751
+ end
+ var off: int = (id hdr) array=0 const=0 @1753
+ var j: int = (num 0) array=0 const=0 @1754
+ while (bin < (id j) (id nodes) p=0) @1755
+  expr (call poke8 rec=- args=[(bin + (bin + (id p) (id off) p=0) (id j) p=0),(call peek8 rec=- args=[(bin + (id gNodeBase) (id j) p=0)] virt=0)] virt=0) @1756
+  assign j = (bin + (id j) (num 1) p=0) @1757
+ end
+ assign off = (bin + (id off) (id nodes) p=0) @1759
+ assign j = (num 0) @1760
+ while (bin < (id j) (id gStrUsed) p=0) @1761
+  expr (call poke8 rec=- args=[(bin + (bin + (id p) (id off) p=0) (id j) p=0),(call peek8 rec=- args=[(bin + (id gStrBase) (id j) p=0)] virt=0)] virt=0) @1762
+  assign j = (bin + (id j) (num 1) p=0) @1763
+ end
+ assign off = (bin + (id off) (id gStrUsed) p=0) @1765
+ assign j = (num 0) @1766
+ while (bin < (id j) (id side) p=0) @1767
+  expr (call poke8 rec=- args=[(bin + (bin + (id p) (id off) p=0) (id j) p=0),(call peek8 rec=- args=[(bin + (id gSideBase) (id j) p=0)] virt=0)] virt=0) @1768
+  assign j = (bin + (id j) (num 1) p=0) @1769
+ end
+ assign off = (bin + (id off) (id side) p=0) @1771
+ assign j = (num 0) @1772
+ while (bin < (id j) (id gSigUsed) p=0) @1773
+  expr (call poke8 rec=- args=[(bin + (bin + (id p) (id off) p=0) (id j) p=0),(call peek8 rec=- args=[(bin + (id gSigBase) (id j) p=0)] virt=0)] virt=0) @1774
+  assign j = (bin + (id j) (num 1) p=0) @1775
+ end
+ assign gOutPtr = (id p) @1778
+ assign gOutLen = (id total) @1779
+ return (num 1) @1780
 end
-func azOutLen @1779 extern=0 dll="" ret=int params=[]
- return (id gOutLen) @1780
+func azBuild @1786 extern=0 dll="" ret=int params=[]
+ expr (call azBuildWindows rec=- args=[] virt=0) @1787
+ return (call azSerialize rec=- args=[] virt=0) @1788
 end
-func fail @1783 extern=0 dll="" ret=void params=[m:int]
- expr (call eprintln rec=- args=[(id m)] virt=0) @1784
- expr (call exit rec=- args=[(num 1)] virt=0) @1785
+func azOutPtr @1791 extern=0 dll="" ret=int params=[]
+ return (id gOutPtr) @1792
 end
-func main @1787 extern=0 dll="" ret=int params=[]
- expr (call azReset rec=- args=[] virt=0) @1788
- var id: int = (call azNew rec=- args=[(num 5),(num 7)] virt=0) array=0 const=0 @1789
- if (bin || (bin != (call azTag rec=- args=[(id id)] virt=0) (num 5) p=0) (bin != (call azLine rec=- args=[(id id)] virt=0) (num 7) p=0) p=0) @1790
-  expr (call fail rec=- args=[(str "node fail")] virt=0) @1791
+func azOutLen @1795 extern=0 dll="" ret=int params=[]
+ return (id gOutLen) @1796
+end
+func fail @1799 extern=0 dll="" ret=void params=[m:int]
+ expr (call eprintln rec=- args=[(id m)] virt=0) @1800
+ expr (call exit rec=- args=[(num 1)] virt=0) @1801
+end
+func main @1803 extern=0 dll="" ret=int params=[]
+ expr (call azReset rec=- args=[] virt=0) @1804
+ var id: int = (call azNew rec=- args=[(num 5),(num 7)] virt=0) array=0 const=0 @1805
+ if (bin || (bin != (call azTag rec=- args=[(id id)] virt=0) (num 5) p=0) (bin != (call azLine rec=- args=[(id id)] virt=0) (num 7) p=0) p=0) @1806
+  expr (call fail rec=- args=[(str "node fail")] virt=0) @1807
  end
- expr (call azSet rec=- args=[(id id),(num 0),(num 111)] virt=0) @1793
- if (bin != (call azGet rec=- args=[(id id),(num 0)] virt=0) (num 111) p=0) @1794
-  expr (call fail rec=- args=[(str "getfail")] virt=0) @1795
+ expr (call azSet rec=- args=[(id id),(num 0),(num 111)] virt=0) @1809
+ if (bin != (call azGet rec=- args=[(id id),(num 0)] virt=0) (num 111) p=0) @1810
+  expr (call fail rec=- args=[(str "getfail")] virt=0) @1811
  end
- var s: int = (call azStrLit rec=- args=[(str "hello")] virt=0) array=0 const=0 @1797
- if (bin == (id s) (num 0) p=0) @1798
-  expr (call fail rec=- args=[(str "str id is NIL")] virt=0) @1799
+ var s: int = (call azStrLit rec=- args=[(str "hello")] virt=0) array=0 const=0 @1813
+ if (bin == (id s) (num 0) p=0) @1814
+  expr (call fail rec=- args=[(str "str id is NIL")] virt=0) @1815
  end
- if (bin != (call azStrLitEq rec=- args=[(id s),(str "hello")] virt=0) (num 1) p=0) @1801
-  expr (call fail rec=- args=[(str "str eq fail")] virt=0) @1802
+ if (bin != (call azStrLitEq rec=- args=[(id s),(str "hello")] virt=0) (num 1) p=0) @1817
+  expr (call fail rec=- args=[(str "str eq fail")] virt=0) @1818
  end
- if (bin != (call azStrEq rec=- args=[(id s),(call azStrLit rec=- args=[(str "hellx")] virt=0)] virt=0) (num 0) p=0) @1804
-  expr (call fail rec=- args=[(str "str neq fail")] virt=0) @1805
+ if (bin != (call azStrEq rec=- args=[(id s),(call azStrLit rec=- args=[(str "hellx")] virt=0)] virt=0) (num 0) p=0) @1820
+  expr (call fail rec=- args=[(str "str neq fail")] virt=0) @1821
  end
- expr (call azListBegin rec=- args=[] virt=0) @1807
- expr (call azListPush rec=- args=[(num 42)] virt=0) @1808
- expr (call azListBegin rec=- args=[] virt=0) @1809
- expr (call azListPush rec=- args=[(num 1)] virt=0) @1810
- expr (call azListPush rec=- args=[(num 2)] virt=0) @1811
- expr (call azListEnd rec=- args=[] virt=0) @1812
- if (bin != (id gLLen) (num 2) p=0) @1813
-  expr (call fail rec=- args=[(str "inner list fail")] virt=0) @1814
+ expr (call azListBegin rec=- args=[] virt=0) @1823
+ expr (call azListPush rec=- args=[(num 42)] virt=0) @1824
+ expr (call azListBegin rec=- args=[] virt=0) @1825
+ expr (call azListPush rec=- args=[(num 1)] virt=0) @1826
+ expr (call azListPush rec=- args=[(num 2)] virt=0) @1827
+ expr (call azListEnd rec=- args=[] virt=0) @1828
+ if (bin != (id gLLen) (num 2) p=0) @1829
+  expr (call fail rec=- args=[(str "inner list fail")] virt=0) @1830
  end
- expr (call azListPush rec=- args=[(num 43)] virt=0) @1816
- expr (call azListEnd rec=- args=[] virt=0) @1817
- if (bin || (bin != (id gLLen) (num 2) p=0) (bin == (id gLStart) (num 0) p=0) p=0) @1818
-  expr (call fail rec=- args=[(str "outer list fail")] virt=0) @1819
+ expr (call azListPush rec=- args=[(num 43)] virt=0) @1832
+ expr (call azListEnd rec=- args=[] virt=0) @1833
+ if (bin || (bin != (id gLLen) (num 2) p=0) (bin == (id gLStart) (num 0) p=0) p=0) @1834
+  expr (call fail rec=- args=[(str "outer list fail")] virt=0) @1835
  end
- if (bin != (call peek32 rec=- args=[(bin + (id gSideBase) (bin * (id gLStart) (num 4) p=0) p=0)] virt=0) (num 42) p=0) @1821
-  expr (call fail rec=- args=[(str "outer word fail")] virt=0) @1822
+ if (bin != (call peek32 rec=- args=[(bin + (id gSideBase) (bin * (id gLStart) (num 4) p=0) p=0)] virt=0) (num 42) p=0) @1837
+  expr (call fail rec=- args=[(str "outer word fail")] virt=0) @1838
  end
- if (bin != (id gTmpUsed) (num 0) p=0) @1824
-  expr (call fail rec=- args=[(str "tmp not popped")] virt=0) @1825
+ if (bin != (id gTmpUsed) (num 0) p=0) @1840
+  expr (call fail rec=- args=[(str "tmp not popped")] virt=0) @1841
  end
- expr (call azTypeClear rec=- args=[] virt=0) @1827
- assign gTy[(num 0)] = (num 3) @1828
- expr (call azListBegin rec=- args=[] virt=0) @1829
- expr (call azTypePush rec=- args=[] virt=0) @1830
- expr (call azListEnd rec=- args=[] virt=0) @1831
- if (bin != (id gLLen) (num 6) p=0) @1832
-  expr (call fail rec=- args=[(str "type push fail")] virt=0) @1833
+ expr (call azTypeClear rec=- args=[] virt=0) @1843
+ assign gTy[(num 0)] = (num 3) @1844
+ expr (call azListBegin rec=- args=[] virt=0) @1845
+ expr (call azTypePush rec=- args=[] virt=0) @1846
+ expr (call azListEnd rec=- args=[] virt=0) @1847
+ if (bin != (id gLLen) (num 6) p=0) @1848
+  expr (call fail rec=- args=[(str "type push fail")] virt=0) @1849
  end
- expr (call azAddFunc rec=- args=[(id id)] virt=0) @1835
- expr (call azAddClassId rec=- args=[(id s),(num 17)] virt=0) @1836
- if (bin != (call azBuild rec=- args=[] virt=0) (num 1) p=0) @1837
-  expr (call fail rec=- args=[(str "build fail")] virt=0) @1838
+ expr (call azAddFunc rec=- args=[(id id)] virt=0) @1851
+ expr (call azAddClassId rec=- args=[(id s),(num 17)] virt=0) @1852
+ if (bin != (call azBuild rec=- args=[] virt=0) (num 1) p=0) @1853
+  expr (call fail rec=- args=[(str "build fail")] virt=0) @1854
  end
- var p: int = (call azOutPtr rec=- args=[] virt=0) array=0 const=0 @1840
- var n: int = (call azOutLen rec=- args=[] virt=0) array=0 const=0 @1841
- if (bin < (id n) (num 256) p=0) @1842
-  expr (call fail rec=- args=[(str "len fail")] virt=0) @1843
+ var p: int = (call azOutPtr rec=- args=[] virt=0) array=0 const=0 @1856
+ var n: int = (call azOutLen rec=- args=[] virt=0) array=0 const=0 @1857
+ if (bin < (id n) (num 256) p=0) @1858
+  expr (call fail rec=- args=[(str "len fail")] virt=0) @1859
  end
- if (bin != (call peek32 rec=- args=[(id p)] virt=0) (num 1414742362) p=0) @1845
-  expr (call fail rec=- args=[(str "magic fail")] virt=0) @1846
+ if (bin != (call peek32 rec=- args=[(id p)] virt=0) (num 1414742362) p=0) @1861
+  expr (call fail rec=- args=[(str "magic fail")] virt=0) @1862
  end
- if (bin != (call peek32 rec=- args=[(bin + (id p) (num 8) p=0)] virt=0) (num 2) p=0) @1848
-  expr (call fail rec=- args=[(str "nodecount fail")] virt=0) @1849
+ if (bin != (call peek32 rec=- args=[(bin + (id p) (num 8) p=0)] virt=0) (num 2) p=0) @1864
+  expr (call fail rec=- args=[(str "nodecount fail")] virt=0) @1865
  end
- expr (call print rec=- args=[(str "ZAST bytes=")] virt=0) @1851
- expr (call println rec=- args=[(id n)] virt=0) @1852
- expr (call exit rec=- args=[(num 0)] virt=0) @1853
+ expr (call print rec=- args=[(str "ZAST bytes=")] virt=0) @1867
+ expr (call println rec=- args=[(id n)] virt=0) @1868
+ expr (call exit rec=- args=[(num 0)] virt=0) @1869
 end

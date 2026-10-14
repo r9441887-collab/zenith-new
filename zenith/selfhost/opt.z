@@ -5140,20 +5140,20 @@ func oSpeedReduceE(e: int, w: int) -> int
             if foundA < 0
                 return 0
             end
-            var xa: int = oMakeBinary("<<", oClone(xp), oMakeNum(foundA))
+            var xa: int = oMakeBinary(azStrLit("<<"), oClone(xp), oMakeNum(foundA))
             var xb: int = oClone(xp)
             if foundB != 0
-                xb = oMakeBinary("<<", oClone(xp), oMakeNum(foundB))
+                xb = oMakeBinary(azStrLit("<<"), oClone(xp), oMakeNum(foundB))
             end
             var inner: int = 0
             if usePlus == 1
-                inner = oMakeBinary("+", xa, xb)
+                inner = oMakeBinary(azStrLit("+"), xa, xb)
             else
-                inner = oMakeBinary("-", xa, xb)
+                inner = oMakeBinary(azStrLit("-"), xa, xb)
             end
             gOSr = gOSr + 1
             if k < 0
-                return oMakeUnary("-", inner)
+                return oMakeUnary(azStrLit("-"), inner)
             end
             return inner
         end
@@ -5207,21 +5207,21 @@ func oSpeedReduceE(e: int, w: int) -> int
         end
         var x: int = azGet(e, 0)
         var xKeep: int = oClone(x)
-        var sign: int = oMakeBinary(">>", oClone(x), oMakeNum(w - 1))
+        var sign: int = oMakeBinary(azStrLit(">>"), oClone(x), oMakeNum(w - 1))
         var mask: int = oMakeNum((1 << n) - 1)
-        var corr: int = oMakeBinary("&", oMakeBinary("-", oMakeNum(0), oClone(sign)), mask)
-        var tv: int = oMakeBinary("+", oClone(x), corr)
+        var corr: int = oMakeBinary(azStrLit("&"), oMakeBinary(azStrLit("-"), oMakeNum(0), oClone(sign)), mask)
+        var tv: int = oMakeBinary(azStrLit("+"), oClone(x), corr)
         var tShift: int = oClone(tv)
         var tSign: int = tv
-        var q: int = oMakeBinary("|", oMakeBinary(">>", tShift, oMakeNum(n)), oMakeBinary("<<", oMakeBinary("-", oMakeNum(0), oMakeBinary(">>", tSign, oMakeNum(w - 1))), oMakeNum(w - n)))
+        var q: int = oMakeBinary(azStrLit("|"), oMakeBinary(azStrLit(">>"), tShift, oMakeNum(n)), oMakeBinary(azStrLit("<<"), oMakeBinary(azStrLit("-"), oMakeNum(0), oMakeBinary(azStrLit(">>"), tSign, oMakeNum(w - 1))), oMakeNum(w - n)))
         gOSr = gOSr + 1
         if isDiv == 1
             if negDiv == 1
-                return oMakeUnary("-", q)
+                return oMakeUnary(azStrLit("-"), q)
             end
             return q
         end
-        return oMakeBinary("-", xKeep, oMakeBinary("<<", q, oMakeNum(n)))
+        return oMakeBinary(azStrLit("-"), xKeep, oMakeBinary(azStrLit("<<"), q, oMakeNum(n)))
     end
     if t == N_UNARY
         var nu: int = oSpeedReduceE(azGet(e, 1), w)
@@ -5964,21 +5964,21 @@ func oNormConstArithE(e: int) -> int
     # x * -1 -> -x
     if oOpIs(op, "*") == 1 && oIsConstInt(r) == 1 && gOI64 == -1 && oMaySide(l) == 0
         gOSr = gOSr + 1
-        return oMakeUnary("-", l)
+        return oMakeUnary(azStrLit("-"), l)
     end
     if oOpIs(op, "*") == 1 && oIsConstInt(l) == 1 && gOI64 == -1 && oMaySide(r) == 0
         gOSr = gOSr + 1
-        return oMakeUnary("-", r)
+        return oMakeUnary(azStrLit("-"), r)
     end
     # x - (-k) -> x + k
     if oOpIs(op, "-") == 1 && oIsConstInt(r) == 1 && gOI64 < 0
         gOSr = gOSr + 1
-        return oMakeBinary("+", l, oMakeNum(0 - gOI64))
+        return oMakeBinary(azStrLit("+"), l, oMakeNum(0 - gOI64))
     end
     # x + (-k) -> x - k   (k > 0, иначе свернётся раньше)
     if oOpIs(op, "+") == 1 && oIsConstInt(r) == 1 && gOI64 < 0
         gOSr = gOSr + 1
-        return oMakeBinary("-", l, oMakeNum(0 - gOI64))
+        return oMakeBinary(azStrLit("-"), l, oMakeNum(0 - gOI64))
     end
     # x - k -> x + (-k) не делаем (прямая форма предпочтительнее)
     return 0
