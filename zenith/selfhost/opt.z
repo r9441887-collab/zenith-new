@@ -4451,6 +4451,22 @@ end
 var gORef: [18432]int
 var gORefN: int = 0
 
+# Worklist для reachability (BFS). Раньше oFindReachable был рекурсивным и
+# использовал ОБЩИЙ буфер gORef как список соседей: каждый рекурсивный вызов
+# делал oRefReset() и перетирал gORef, по которому шёл внешний цикл — из-за
+# этого соседи после первого (h2/hashLoop) терялись, и DCE ошибочно вырезал
+# достижимые функции. Работаем через отдельный worklist: gORef читается в
+# gORchWork целиком ДО дальнейших шагов, поэтому рекурсивного затирания нет.
+var gORchWork: [16384]int
+var gORchWorkN: int = 0
+
+func oReachEnq(name: int)
+    if gORchWorkN < 16384
+        gORchWork[gORchWorkN] = name
+        gORchWorkN = gORchWorkN + 1
+    end
+end
+
 func oRefReset()
     gORefN = 0
 end
@@ -4794,26 +4810,33 @@ end
 # ---- findReachable (optimizer.cpp:236-253) ----
 
 func oFindReachable(name: int)
-    if oSetHas(gPReach, gNReach, name) == 1
-        return
-    end
-    var fid: int = oIsUserFuncId(name)
-    if fid < 0
-        return
-    end
-    if gNReach < 8192
-        poke32(gPReach + gNReach * 24, name)
-        gNReach = gNReach + 1
-    end
-    if azGet(fid, 11) != 0
-        return
-    end
-    oRefReset()
-    oCollectFuncRefsBlock(azGet(fid, 9), azGet(fid, 10))
-    var i: int = 0
-    while i < gORefN
-        oFindReachable(peek32(gPORef + i * 24))
-        i = i + 1
+    # BFS-worklist транзитивного замыкания. gORchWork — отдельный стек имён,
+    # gORef (общий буфер сбора) читается в worklist целиком на каждом шаге,
+    # поэтому oRefReset() внутри следующего шага не затирает необработанных
+    # соседей (это и был баг рекурсивной версии: h2/hashLoop терялись).
+    gORchWorkN = 0
+    oReachEnq(name)
+    while gORchWorkN > 0
+        gORchWorkN = gORchWorkN - 1
+        var cur: int = gORchWork[gORchWorkN]
+        if oSetHas(gPReach, gNReach, cur) == 0
+            var fid: int = oIsUserFuncId(cur)
+            if fid >= 0
+                if gNReach < 8192
+                    poke32(gPReach + gNReach * 24, cur)
+                    gNReach = gNReach + 1
+                end
+                if azGet(fid, 11) == 0
+                    oRefReset()
+                    oCollectFuncRefsBlock(azGet(fid, 9), azGet(fid, 10))
+                    var i: int = 0
+                    while i < gORefN
+                        oReachEnq(peek32(gPORef + i * 24))
+                        i = i + 1
+                    end
+                end
+            end
+        end
     end
 end
 
