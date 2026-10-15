@@ -5021,6 +5021,21 @@ func cgBuildELF()
         end
     end
 
+    # sound-fixups (sound_gen synth): RIP-relative lea r11 -> .data (LUT/SEED).
+    # RVAs already known (buildImportData laid out sound data when soundUsed).
+    # Slots: 0=SEED 1=LUT (CG_SND_* in cg_expr.z).
+    if cgSoundUsed != 0
+        var sfm: int = 0
+        while sfm < cgSoundFixN
+            var stgt: int = cgSoundSeedRVA
+            if cgSoundFixSlot[sfm] == CG_SND_LUT
+                stgt = cgSoundLutRVA
+            end
+            cgElfPatchDisp(cgSoundFixPos[sfm], stgt)
+            sfm = sfm + 1
+        end
+    end
+
     # ---- File layout (:914..940) ----
     var textSize: int = cgCodeLen
     var rdataSize: int = cgRDataLen
@@ -6482,6 +6497,9 @@ func cgFreshState()
     # сброса до сих пор не было (латентный утечек-баг, нашли здесь же).
     cgHttpGetUsed = 0
     cgSoundUsed = 0
+    cgSoundFixN = 0
+    cgSoundGenHelperEmitted = 0
+    cgSoundMixHelperEmitted = 0
     cgTlsUsed = 0
     cgJsUsed = 0
     cgDisasmUsed = 0

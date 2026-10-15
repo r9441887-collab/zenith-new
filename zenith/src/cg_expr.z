@@ -7219,6 +7219,10 @@ func cgEmitCallBody(c: int) -> int
             if cgTryShaderCall(c) == 1
                 return cgLinResReg
             end
+            # звуковой синтез sound_gen/sound_mix (port codegen_sound.cpp, Linux)
+            if cgTrySoundCall(c) == 1
+                return cgLinResReg
+            end
             # codegen.cpp:5593..5613 — tls/js/disasm живут ВНЕ блока
             # appType == Linux (там Console || GUI || Linux), но для .z
             # бэкенда условия сводятся к cgKoDriver(): архитектура у нас
@@ -15651,3 +15655,615 @@ func cgTryLinuxWLWindowCall(c: int) -> int
     end
     return 1
 end
+
+# ===================== SOUND SYNTHESIS (port codegen_sound.cpp) =====================
+# src/cg_sound.z — порт src/codegen_sound.cpp (часть: СИНТЕЗ для Linux).
+#
+# Реализует звуковой синтез sound_gen / sound_mix (чистый register-код, без
+# OS-вызовов) как position-independent x86-64 хелпер, вшиваемый в .text первого
+# сайта вызова ровно один раз (как httpJson). Воспроизведение (winmm, Windows
+# PE) здесь НЕ портируется — по договорённости делаем только Linux-синтез.
+#
+# Провенанс (codegen_sound.cpp): emitSoundGenHelper 126..314, emitSoundMixHelper
+# 321..348, ветки sound_gen/sound_mix в trySoundCall 404..474. Байтовые
+# последовательности перенесены буквально (rex/modrm/imm как в C++).
+#
+# Адреса LUT/SEED берутся из .data (cg_elf.z резервирует их при soundUsed) через
+# RIP-relative lea + выделенный sound-fixup список; cgBuildELF патчит disp32 на
+# cgSoundSeedRVA/cgSoundLutRVA через cgElfPatchDisp.
+#
+# Module — ни `app`, ни `main`; подключается строго в линейной цепочке `use`
+# (см. codegen.z): cg_expr -> cg_sound -> cg_type -> cg_httpjson -> cg_emit.
+
+
+# ---- sound-fixup слоты (индексы в rv-массиве, которые патчит cgBuildELF) ----
+const CG_SND_SEED: int = 0
+const CG_SND_LUT: int = 1
+
+var cgSoundFixPos: [512]int
+var cgSoundFixSlot: [512]int
+var cgSoundFixN: int = 0
+
+func cgPushSoundFix(pos: int, slot: int)
+    if cgSoundFixN < 512
+        cgSoundFixPos[cgSoundFixN] = pos
+        cgSoundFixSlot[cgSoundFixN] = slot
+        cgSoundFixN = cgSoundFixN + 1
+    end
+end
+
+# ret-метка общего выхода хелпера синтеза (у нас нет C++-лямбд — держим в
+# глобале, выставляется один раз в emitSoundGenHelper).
+var gCSndRet: int = 0
+
+# состояние «хелпер уже вшит» (один раз на программу, как httpJson)
+var cgSoundGenHelperEmitted: int = 0
+var cgSoundGenHelperLabel: int = 0
+var cgSoundMixHelperEmitted: int = 0
+var cgSoundMixHelperLabel: int = 0
+
+# lea r11, [rip+disp32] на слот .data (LUT/SEED) через sound-fixup
+func cgSndLeaR11(slot: int)
+    emit8(0x4C)
+    emit8(0x8D)
+    emit8(0x1D)
+    cgPushSoundFix(cgCodeLen, slot)
+    emit32(0)
+end
+
+# ecx = (r8d >> 16) & 511   (phase index into 512-entry LUT)
+func cgSndIndex()
+    emit8(0x41)
+    emit8(0x8B)
+    emit8(0xC8)
+    emit8(0xC1)
+    emit8(0xE9)
+    emit8(16)
+    emit8(0x81)
+    emit8(0xE1)
+    emit32(511)
+end
+
+# eax = (eax * vol) / 100   (vol in r10d)
+func cgSndVolScale()
+    emit8(0x41)
+    emit8(0x0F)
+    emit8(0xAF)
+    emit8(0xC2)
+    emit8(0x99)
+    emit8(0xB9)
+    emit32(100)
+    emit8(0xF7)
+    emit8(0xF9)
+end
+
+# ---------------------------------------------------------------------
+# Один сегмент (bits, wave): фазовый аккумулятор r8d += r9d, форма в eax
+# [-32768..32767], запись bpc байт, декремент rsi, цикл. Выход -> gCSndRet.
+#   bpc 1=8bit 2=16bit 3=24bit ; wave 0=sin 1=square 2=tri 3=saw 4=noise
+# ---------------------------------------------------------------------
+func cgSndWaveSeg(bpc: int, wave: int, entry: int)
+    var head: int = newLabel()
+    var sqPlus: int = newLabel()
+    emitLabel(entry)
+    if wave == 0 || wave == 2 || wave == 3
+        cgSndLeaR11(CG_SND_LUT)
+    else
+        if wave == 4
+            cgSndLeaR11(CG_SND_SEED)
+        end
+    end
+    if wave != 4
+        emit8(0x45)
+        emit8(0x31)
+        emit8(0xC0)
+    end
+    emitLabel(head)
+
+    # ---- форма волны -> eax ----
+    if wave == 0
+        # sine: movsx eax, word [r11+rcx*2]
+        cgSndIndex()
+        emit8(0x49)
+        emit8(0x0F)
+        emit8(0xBF)
+        emit8(0x04)
+        emit8(0x4B)
+    else
+        if wave == 1
+            # square
+            cgSndIndex()
+            emit8(0xB8)
+            emit32(32767)
+            emit8(0x81)
+            emit8(0xF9)
+            emit32(256)
+            emitJccRaw(0x8C, sqPlus)
+            emit8(0xB8)
+            emit32(0 - 32767)
+            emitLabel(sqPlus)
+        else
+            if wave == 2
+                # triangle
+                cgSndIndex()
+                emit8(0xB8)
+                emit32(511)
+                emit8(0x29)
+                emit8(0xC8)
+                emit8(0x81)
+                emit8(0xF9)
+                emit32(256)
+                emit8(0x0F)
+                emit8(0x4C)
+                emit8(0xC1)
+                emit8(0x01)
+                emit8(0xC0)
+                emit8(0xB9)
+                emit32(256)
+                emit8(0x29)
+                emit8(0xC1)
+                emit8(0xC1)
+                emit8(0xE1)
+                emit8(7)
+                emit8(0x89)
+                emit8(0xC8)
+            else
+                if wave == 3
+                    # saw
+                    cgSndIndex()
+                    emit8(0x8D)
+                    emit8(0x04)
+                    emit8(0x09)
+                    emit8(0xB9)
+                    emit32(512)
+                    emit8(0x29)
+                    emit8(0xC1)
+                    emit8(0xC1)
+                    emit8(0xE1)
+                    emit8(6)
+                    emit8(0x89)
+                    emit8(0xC8)
+                else
+                    # noise: inline LCG
+                    emit8(0x41)
+                    emit8(0x8B)
+                    emit8(0x03)
+                    emit8(0x69)
+                    emit8(0xC0)
+                    emit32(1103515245)
+                    emit8(0x05)
+                    emit32(12345)
+                    emit8(0x41)
+                    emit8(0x89)
+                    emit8(0x03)
+                    emit8(0xC1)
+                    emit8(0xE8)
+                    emit8(16)
+                    emit8(0xB9)
+                    emit32(32767)
+                    emit8(0x29)
+                    emit8(0xC1)
+                    emit8(0x89)
+                    emit8(0xC8)
+                end
+            end
+        end
+    end
+
+    cgSndVolScale()
+
+    if wave != 4
+        emit8(0x45)
+        emit8(0x01)
+        emit8(0xC8)
+    end
+
+    # ---- запись bpc байт + цикл ----
+    if bpc == 1
+        emit8(0xC1)
+        emit8(0xF8)
+        emit8(8)
+        emit8(0x05)
+        emit32(128)
+        emit8(0x88)
+        emit8(0x07)
+        emit8(0x48)
+        emit8(0x83)
+        emit8(0xC7)
+        emit8(1)
+    else
+        if bpc == 2
+            emit8(0x66)
+            emit8(0x89)
+            emit8(0x07)
+            emit8(0x48)
+            emit8(0x83)
+            emit8(0xC7)
+            emit8(2)
+        else
+            emit8(0x66)
+            emit8(0x89)
+            emit8(0x07)
+            emit8(0xC1)
+            emit8(0xE8)
+            emit8(16)
+            emit8(0x88)
+            emit8(0x47)
+            emit8(0x02)
+            emit8(0x48)
+            emit8(0x83)
+            emit8(0xC7)
+            emit8(3)
+        end
+    end
+    emit8(0x48)
+    emit8(0xFF)
+    emit8(0xCE)
+    emitJccRaw(0x85, head)
+    emitJmp(gCSndRet)
+end
+
+# (bits, wave)-диспетч в 5 сегментов + тела сегментов
+func cgSndBitsRegion(bpc: int, region: int)
+    var e0: int = newLabel()
+    var e1: int = newLabel()
+    var e2: int = newLabel()
+    var e3: int = newLabel()
+    var e4: int = newLabel()
+    emitLabel(region)
+    emit8(0x41)
+    emit8(0x83)
+    emit8(0xF8)
+    emit8(0)
+    emitJccRaw(0x84, e0)
+    emit8(0x41)
+    emit8(0x83)
+    emit8(0xF8)
+    emit8(1)
+    emitJccRaw(0x84, e1)
+    emit8(0x41)
+    emit8(0x83)
+    emit8(0xF8)
+    emit8(2)
+    emitJccRaw(0x84, e2)
+    emit8(0x41)
+    emit8(0x83)
+    emit8(0xF8)
+    emit8(3)
+    emitJccRaw(0x84, e3)
+    emitJmp(e4)
+    cgSndWaveSeg(bpc, 0, e0)
+    cgSndWaveSeg(bpc, 1, e1)
+    cgSndWaveSeg(bpc, 2, e2)
+    cgSndWaveSeg(bpc, 3, e3)
+    cgSndWaveSeg(bpc, 4, e4)
+end
+
+# ---------------------------------------------------------------------
+# Хелпер sound_gen. ABI: rdi=buf rsi=samples rdx=rate rcx=bits r8=wave
+# r9=freq r10=vol. Только volatile-реги, возврат 0 в eax.
+# ---------------------------------------------------------------------
+func emitSoundGenHelper()
+    gCSndRet = newLabel()
+    var ret: int = gCSndRet
+
+    # samples <= 0 -> ret
+    emit8(0x48)
+    emit8(0x85)
+    emit8(0xF6)
+    emitJccRaw(0x8E, ret)
+
+    # freq == 0 -> silent fill
+    var silent: int = newLabel()
+    emit8(0x45)
+    emit8(0x85)
+    emit8(0xC9)
+    emitJccRaw(0x84, silent)
+
+    # r9d = phase step = (freq * (512<<16)) / rate
+    emit8(0x4C)
+    emit8(0x89)
+    emit8(0xC8)
+    emit8(0x48)
+    emit8(0x69)
+    emit8(0xC0)
+    emit32(0x02000000)
+    emit8(0x4B)
+    emit8(0x89)
+    emit8(0xD3)
+    emit8(0x31)
+    emit8(0xD2)
+    emit8(0x49)
+    emit8(0xF7)
+    emit8(0xF3)
+    emit8(0x41)
+    emit8(0x89)
+    emit8(0xC1)
+
+    # dispatch bit depth 8/16/24 (default 24)
+    var bits8: int = newLabel()
+    var bits16: int = newLabel()
+    var bits24: int = newLabel()
+    emit8(0x83)
+    emit8(0xF9)
+    emit8(8)
+    emitJccRaw(0x84, bits8)
+    emit8(0x83)
+    emit8(0xF9)
+    emit8(16)
+    emitJccRaw(0x84, bits16)
+    emitJmp(bits24)
+
+    cgSndBitsRegion(1, bits8)
+    cgSndBitsRegion(2, bits16)
+    cgSndBitsRegion(3, bits24)
+
+    # ---------- silent fill (freq == 0) ----------
+    emitLabel(silent)
+    var sil8: int = newLabel()
+    var sil16: int = newLabel()
+    var sil24: int = newLabel()
+    emit8(0x83)
+    emit8(0xF9)
+    emit8(8)
+    emitJccRaw(0x84, sil8)
+    emit8(0x83)
+    emit8(0xF9)
+    emit8(16)
+    emitJccRaw(0x84, sil16)
+    emitJmp(sil24)
+
+    var h8: int = newLabel()
+    emitLabel(sil8)
+    emitLabel(h8)
+    emit8(0xC6)
+    emit8(0x07)
+    emit8(0x00)
+    emit8(0x48)
+    emit8(0x83)
+    emit8(0xC7)
+    emit8(1)
+    emit8(0x48)
+    emit8(0xFF)
+    emit8(0xCE)
+    emitJccRaw(0x85, h8)
+    emitJmp(ret)
+
+    var h16: int = newLabel()
+    emitLabel(sil16)
+    emitLabel(h16)
+    emit8(0x66)
+    emit8(0xC7)
+    emit8(0x07)
+    emit16(0)
+    emit8(0x48)
+    emit8(0x83)
+    emit8(0xC7)
+    emit8(2)
+    emit8(0x48)
+    emit8(0xFF)
+    emit8(0xCE)
+    emitJccRaw(0x85, h16)
+    emitJmp(ret)
+
+    var h24: int = newLabel()
+    emitLabel(sil24)
+    emitLabel(h24)
+    emit8(0x66)
+    emit8(0xC7)
+    emit8(0x07)
+    emit16(0)
+    emit8(0xC6)
+    emit8(0x47)
+    emit8(0x02)
+    emit8(0x00)
+    emit8(0x48)
+    emit8(0x83)
+    emit8(0xC7)
+    emit8(3)
+    emit8(0x48)
+    emit8(0xFF)
+    emit8(0xCE)
+    emitJccRaw(0x85, h24)
+    emitJmp(ret)
+
+    emitLabel(ret)
+    emit8(0x31)
+    emit8(0xC0)
+    emit8(0xC3)
+end
+
+# ---------------------------------------------------------------------
+# Хелпер sound_mix: target[i] += src[i] с клиппингом [-32768..32767].
+# ABI: rdi=target rsi=src rdx=count. Возврат 0 в eax.
+# ---------------------------------------------------------------------
+func emitSoundMixHelper()
+    var ret: int = newLabel()
+    var head: int = newLabel()
+    var hiOk: int = newLabel()
+    var loOk: int = newLabel()
+
+    emit8(0x48)
+    emit8(0x85)
+    emit8(0xD2)
+    emitJccRaw(0x8E, ret)
+
+    emitLabel(head)
+    emit8(0x48)
+    emit8(0x0F)
+    emit8(0xBF)
+    emit8(0x06)
+    emit8(0x48)
+    emit8(0x0F)
+    emit8(0xBF)
+    emit8(0x0F)
+    emit8(0x01)
+    emit8(0xC8)
+    emit8(0x3D)
+    emit32(32767)
+    emitJccRaw(0x8E, hiOk)
+    emit8(0xB8)
+    emit32(32767)
+    emitLabel(hiOk)
+    emit8(0x3D)
+    emit32(0 - 32768)
+    emitJccRaw(0x8D, loOk)
+    emit8(0xB8)
+    emit32(0 - 32768)
+    emitLabel(loOk)
+    emit8(0x66)
+    emit8(0x89)
+    emit8(0x07)
+    emit8(0x48)
+    emit8(0x83)
+    emit8(0xC6)
+    emit8(2)
+    emit8(0x48)
+    emit8(0x83)
+    emit8(0xC7)
+    emit8(2)
+    emit8(0x48)
+    emit8(0xFF)
+    emit8(0xCA)
+    emitJccRaw(0x85, head)
+
+    emitLabel(ret)
+    emit8(0x31)
+    emit8(0xC0)
+    emit8(0xC3)
+end
+
+# ---------------------------------------------------------------------
+# cgTrySoundCall — диспетч синтеза sound_gen / sound_mix (Linux).
+# (Воспроизведение winmm — Windows PE — здесь не портируется.)
+# ---------------------------------------------------------------------
+func cgTrySoundCall(c: int) -> int
+    var name: int = cgF(c, 0)
+    var isGen: int = 0
+    var isMix: int = 0
+    if cgStrIs(name, "sound_gen") == 1 && cgCallArgc(c) == 7
+        isGen = 1
+    end
+    if cgStrIs(name, "sound_mix") == 1 && cgCallArgc(c) == 3
+        isMix = 1
+    end
+    if isGen == 0 && isMix == 0
+        return 0
+    end
+
+    var saved: int = cgRegsUsed
+    spillRegs()
+    cgRegsUsed = 0
+
+    var exit: int = newLabel()
+
+    if isGen == 1
+        var done: int = newLabel()
+        var a0: int = cgEmitExpr(cgCallArg(c, 0))
+        if a0 != 7
+            emitMovReg(7, a0)
+        end
+        freeReg(a0)
+        var a1: int = cgEmitExpr(cgCallArg(c, 1))
+        if a1 != 6
+            emitMovReg(6, a1)
+        end
+        freeReg(a1)
+        var a2: int = cgEmitExpr(cgCallArg(c, 2))
+        if a2 != 2
+            emitMovReg(2, a2)
+        end
+        freeReg(a2)
+        var a3: int = cgEmitExpr(cgCallArg(c, 3))
+        if a3 != 1
+            emitMovReg(1, a3)
+        end
+        freeReg(a3)
+        var a4: int = cgEmitExpr(cgCallArg(c, 4))
+        emit8(0x49)
+        emit8(0x89)
+        emit8((0xC0 | (a4 << 3)))
+        freeReg(a4)
+        var a5: int = cgEmitExpr(cgCallArg(c, 5))
+        emit8(0x49)
+        emit8(0x89)
+        emit8((0xC1 | (a5 << 3)))
+        freeReg(a5)
+        var a6: int = cgEmitExpr(cgCallArg(c, 6))
+        emit8(0x49)
+        emit8(0x89)
+        emit8((0xC2 | (a6 << 3)))
+        freeReg(a6)
+
+        if cgSoundGenHelperEmitted == 0
+            cgSoundGenHelperEmitted = 1
+            cgSoundGenHelperLabel = newLabel()
+            var after: int = newLabel()
+            emitJmp(after)
+            emitLabel(cgSoundGenHelperLabel)
+            emitSoundGenHelper()
+            emitLabel(after)
+        end
+        emit8(0xE8)
+        cgFixPush(cgCodeLen, cgSoundGenHelperLabel)
+        emit32(0)
+        emitLabel(done)
+        emitJmp(exit)
+    end
+
+    if isMix == 1
+        var done2: int = newLabel()
+        var b0: int = cgEmitExpr(cgCallArg(c, 0))
+        if b0 != 7
+            emitMovReg(7, b0)
+        end
+        freeReg(b0)
+        var b1: int = cgEmitExpr(cgCallArg(c, 1))
+        if b1 != 6
+            emitMovReg(6, b1)
+        end
+        freeReg(b1)
+        var b2: int = cgEmitExpr(cgCallArg(c, 2))
+        if b2 != 2
+            emitMovReg(2, b2)
+        end
+        freeReg(b2)
+
+        if cgSoundMixHelperEmitted == 0
+            cgSoundMixHelperEmitted = 1
+            cgSoundMixHelperLabel = newLabel()
+            var after2: int = newLabel()
+            emitJmp(after2)
+            emitLabel(cgSoundMixHelperLabel)
+            emitSoundMixHelper()
+            emitLabel(after2)
+        end
+        emit8(0xE8)
+        cgFixPush(cgCodeLen, cgSoundMixHelperLabel)
+        emit32(0)
+        emitLabel(done2)
+        emitJmp(exit)
+    end
+
+    # общий выход: пересаживаем результат (rax) в регистр аллокатора
+    emitLabel(exit)
+    cgRegsUsed = 0
+    freeReg(1)
+    freeReg(2)
+    freeReg(3)
+    var r: int = allocReg()
+    if r != 0
+        emitMovReg(r, 0)
+        freeReg(0)
+    end
+    cgRegsUsed = (saved & ~(1 << r))
+    reloadRegs()
+    cgRegsUsed = (saved | (1 << r))
+    if r < 0
+        cgLinResReg = 0
+    else
+        cgLinResReg = r
+    end
+    return 1
+end
+
