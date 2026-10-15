@@ -8619,6 +8619,11 @@ func cgEmitStmt(s: int) -> int
     end
 
     if st == N_FOR
+        # autovectorization tranche v1: если тело — safe element-wise int-цикл
+        # c[i]=a[i]+b[i], эмитим packed SSE2 + скалярный хвост и выходим.
+        if cgTryVectorizeFor(s) == 1
+            return 0
+        end
         var foLoop: int = newLabel()
         var foCont: int = newLabel()
         var foEnd: int = newLabel()
@@ -16267,3 +16272,202 @@ func cgTrySoundCall(c: int) -> int
     return 1
 end
 
+
+# =====================================================================
+# Autovectorization tranche v1: detect a safe element-wise int loop
+#     for i = <start> to <end>  (step absent or 1)
+#         c[i] = a[i] + b[i]
+# (a,b,c non-ptr int arrays, single-statement body) and emit a 4-wide packed
+# SSE2 loop + scalar tail. Returns 1 if the loop was vectorized, 0 = fall back
+# to the normal scalar emission.
+# =====================================================================
+func cgTryVectorizeFor(s: int) -> int
+    var vid: int = cgF(s, 0)                    # имя переменной цикла
+    var step: int = cgF(s, 3)
+    if step != 0
+        if cgTag(step) != N_NUMBER
+            return 0
+        end
+        if cgNumVal(step) != 1
+            return 0
+        end
+    end
+    if cgF(s, 5) != 1                           # body = ровно 1 statement
+        return 0
+    end
+    var asg: int = cgSide(cgF(s, 4))
+    if cgTag(asg) != N_ASSIGN
+        return 0
+    end
+    if cgF(asg, 3) == 0 || cgTag(cgF(asg, 3)) != N_IDENT
+        return 0
+    end
+    if cgStrIdsEq(cgF(cgF(asg, 3), 0), vid) == 0
+        return 0
+    end
+    var val: int = cgF(asg, 4)
+    if cgTag(val) != N_BINARY
+        return 0
+    end
+    if cgStrIs(cgF(val, 2), "+") == 0
+        return 0
+    end
+    var la: int = cgF(val, 0)
+    var ra: int = cgF(val, 1)
+    if cgTag(la) != N_ARRAYACC || cgTag(ra) != N_ARRAYACC
+        return 0
+    end
+    if cgTag(cgF(la, 1)) != N_IDENT || cgTag(cgF(ra, 1)) != N_IDENT
+        return 0
+    end
+    if cgStrIdsEq(cgF(cgF(la, 1), 0), vid) == 0 || cgStrIdsEq(cgF(cgF(ra, 1), 0), vid) == 0
+        return 0
+    end
+    # int32 arrays, non-pointer (stride 4) — только их и векторизуем в v1
+    if cgTIsPtr(cgExprType(cgF(la, 0))) != 0 || cgTIsPtr(cgExprType(cgF(ra, 0))) != 0
+        return 0
+    end
+    if cgArrayElemStride(cgExprType(la)) != 8
+        return 0
+    end
+    if cgArrayElemStride(cgExprType(ra)) != 8
+        return 0
+    end
+    var cName: int = cgF(asg, 0)
+    var civ: int = cgVarFind(cName)
+    if civ < 0 || cgViGlobal[civ] != 0
+        return 0
+    end
+    if cgTIsPtr(cgViType[civ]) != 0 || cgViArr[civ] == 0
+        return 0
+    end
+    if cgArrayElemStride(cgViType[civ]) != 8
+        return 0
+    end
+
+    # ================= ЭМИССИЯ =================
+    var vecL: int = newLabel()
+    var vecTail: int = newLabel()
+    var tailL: int = newLabel()
+    var doneL: int = newLabel()
+    var foOff: int = 0
+    # foOff = смещение переменной цикла в стеке
+    var lvi: int = cgVarFind(cgF(s, 0))
+    if lvi < 0
+        return 0
+    end
+    foOff = cgViOff[lvi]
+
+    # i = start  -> [foOff]
+    var st: int = cgEmitExpr(cgF(s, 1))
+    if st != 0
+        emitMovReg(0, st)
+        freeReg(st)
+    end
+    emitStoreToBP64(foOff)
+    freeReg(0)
+
+    # ---- vector main loop ----
+    emitLabel(vecL)
+    var iv: int = allocReg()
+    if iv < 0
+        iv = 0
+    end
+    emitLoadRegFromBP64(iv, foOff)
+    var ev: int = cgEmitExpr(cgF(s, 2))          # end (пере-вычисляем, как оригинал)
+    var i4: int = allocReg()
+    if i4 < 0
+        i4 = 0
+    end
+    emitMovReg(i4, iv)
+    var four: int = allocReg()
+    if four < 0
+        four = 0
+    end
+    emitMovRegImm(four, 2)
+    emitAdd(i4, four)
+    freeReg(four)
+    # cmp i4, ev ; jg vecTail   (signed: i+4 > end -> хвост)
+    emit8(0x48)
+    emit8(0x39)
+    emit8(0xC0 | ((ev & 7) << 3) | (i4 & 7))
+    emit8(0x0F)
+    emit8(0x8F)
+    cgFixPush(cgCodeLen, vecTail)
+    emit32(0)
+    freeReg(i4)
+    freeReg(ev)
+    # &a, &b, &c
+    var baseA: int = cgEmitAddrOfExpr(cgF(la, 0))
+    var baseB: int = cgEmitAddrOfExpr(cgF(ra, 0))
+    var baseC: int = allocReg()
+    if baseC < 0
+        baseC = 0
+    end
+    emitLeaRegFromBP(baseC, cgViOff[civ])
+    # movdqu xmm0,[a+i*4]; movdqu xmm1,[b+i*4]; paddd; movdqu [c+i*4]
+    emitMovdquLoadQ(0, baseA, iv)
+    emitMovdquLoadQ(1, baseB, iv)
+    emitPaddq(0, 1)
+    emitMovdquStoreQ(baseC, iv, 0)
+    freeReg(baseA)
+    freeReg(baseB)
+    freeReg(baseC)
+    # i += 4 -> [foOff]
+    var iv2: int = allocReg()
+    if iv2 < 0
+        iv2 = 0
+    end
+    emitLoadRegFromBP64(iv2, foOff)
+    var four2: int = allocReg()
+    if four2 < 0
+        four2 = 0
+    end
+    emitMovRegImm(four2, 2)
+    emitAdd(iv2, four2)
+    freeReg(four2)
+    emitMovReg(0, iv2)
+    freeReg(iv2)
+    emitStoreToBP64(foOff)
+    freeReg(0)
+    freeReg(iv)
+    emitJmp(vecL)
+
+    # ---- scalar tail ----
+    emitLabel(vecTail)
+    emitLabel(tailL)
+    var tv: int = allocReg()
+    if tv < 0
+        tv = 0
+    end
+    emitLoadRegFromBP64(tv, foOff)
+    var te: int = cgEmitExpr(cgF(s, 2))
+    # cmp tv, te ; jge done  (i >= end -> конец)
+    emit8(0x48)
+    emit8(0x39)
+    emit8(0xC0 | ((te & 7) << 3) | (tv & 7))
+    emit8(0x0F)
+    emit8(0x8D)
+    cgFixPush(cgCodeLen, doneL)
+    emit32(0)
+    freeReg(te)
+    freeReg(tv)
+    # тело (скаляр) — переиспользует стек-переменную цикла [foOff]
+    cgEmitBlock(cgF(s, 4), cgF(s, 5))
+    # i++
+    var tv2: int = allocReg()
+    if tv2 < 0
+        tv2 = 0
+    end
+    emitLoadRegFromBP64(tv2, foOff)
+    emit8(0x48)
+    emit8(0xFF)
+    emit8(0xC0 + (tv2 & 7))
+    emitMovReg(0, tv2)
+    freeReg(tv2)
+    emitStoreToBP64(foOff)
+    freeReg(0)
+    emitJmp(tailL)
+    emitLabel(doneL)
+    return 1
+end

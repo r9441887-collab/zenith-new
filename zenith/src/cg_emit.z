@@ -3079,3 +3079,69 @@ func emitPaddd(dst: int, src: int)
         emit8(0xC0 | ((dst & 7) << 3) | (src & 7))
     end
 end
+
+# 64-bit variants (Zenith int is 8 bytes): scale field = 3 -> [base+idx*8],
+# and paddq (packed quadword) adds 2 x int64 per xmm. (paddd above is 32-bit.)
+func emitMovdquLoadQ(xmm: int, base: int, idx: int)
+    var rex: int = 0
+    if xmm >= 8
+        rex = rex | 0x04
+    end
+    if base >= 8
+        rex = rex | 0x01
+    end
+    if idx >= 8
+        rex = rex | 0x02
+    end
+    emit8(0xF3)
+    if rex != 0
+        emit8(0x40 | rex)
+    end
+    emit8(0x0F)
+    emit8(0x6F)
+    emit8(0x04 | ((xmm & 7) << 3))
+    emit8((3 << 6) | ((idx & 7) << 3) | (base & 7))
+end
+
+func emitMovdquStoreQ(base: int, idx: int, xmm: int)
+    var rex: int = 0
+    if xmm >= 8
+        rex = rex | 0x04
+    end
+    if base >= 8
+        rex = rex | 0x01
+    end
+    if idx >= 8
+        rex = rex | 0x02
+    end
+    emit8(0xF3)
+    if rex != 0
+        emit8(0x40 | rex)
+    end
+    emit8(0x0F)
+    emit8(0x7F)
+    emit8(0x04 | ((xmm & 7) << 3))
+    emit8((3 << 6) | ((idx & 7) << 3) | (base & 7))
+end
+
+func emitPaddq(dst: int, src: int)
+    if dst < 8 && src < 8
+        emit8(0x66)
+        emit8(0x0F)
+        emit8(0xD4)
+        emit8(0xC0 | ((dst & 7) << 3) | (src & 7))
+    else
+        var rex: int = 0x40
+        if dst >= 8
+            rex = rex | 0x04
+        end
+        if src >= 8
+            rex = rex | 0x01
+        end
+        emit8(0x66)
+        emit8(rex)
+        emit8(0x0F)
+        emit8(0xD4)
+        emit8(0xC0 | ((dst & 7) << 3) | (src & 7))
+    end
+end
