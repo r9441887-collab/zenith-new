@@ -3005,3 +3005,77 @@ func cgSmokeAddr() -> int
     end
     return h
 end
+
+# =====================================================================
+# Packed (vector) SSE2 int32 ops — autovectorization tranche v1.
+# 128-bit packed ops process 4 x int32 at once. Base addressing form is
+# [base + idx*4] (int32 element stride). Unaligned (movdqu) so we don't
+# need 16-byte alignment on the arrays.
+# =====================================================================
+
+# movdqu xmm, [base + idx*4]   ; F3 0F 6F /r   (load 4x int32)
+func emitMovdquLoad(xmm: int, base: int, idx: int)
+    var rex: int = 0
+    if xmm >= 8
+        rex = rex | 0x04
+    end
+    if base >= 8
+        rex = rex | 0x01
+    end
+    if idx >= 8
+        rex = rex | 0x02
+    end
+    emit8(0xF3)
+    if rex != 0
+        emit8(0x40 | rex)
+    end
+    emit8(0x0F)
+    emit8(0x6F)
+    emit8(0x04 | ((xmm & 7) << 3))
+    emit8((2 << 6) | ((idx & 7) << 3) | (base & 7))
+end
+
+# movdqu [base + idx*4], xmm   ; F3 0F 7F /r   (store 4x int32)
+func emitMovdquStore(base: int, idx: int, xmm: int)
+    var rex: int = 0
+    if xmm >= 8
+        rex = rex | 0x04
+    end
+    if base >= 8
+        rex = rex | 0x01
+    end
+    if idx >= 8
+        rex = rex | 0x02
+    end
+    emit8(0xF3)
+    if rex != 0
+        emit8(0x40 | rex)
+    end
+    emit8(0x0F)
+    emit8(0x7F)
+    emit8(0x04 | ((xmm & 7) << 3))
+    emit8((2 << 6) | ((idx & 7) << 3) | (base & 7))
+end
+
+# paddd xmmDst, xmmSrc         ; 66 0F FE /r   (packed add dword)
+func emitPaddd(dst: int, src: int)
+    if dst < 8 && src < 8
+        emit8(0x66)
+        emit8(0x0F)
+        emit8(0xFE)
+        emit8(0xC0 | ((dst & 7) << 3) | (src & 7))
+    else
+        var rex: int = 0x40
+        if dst >= 8
+            rex = rex | 0x04
+        end
+        if src >= 8
+            rex = rex | 0x01
+        end
+        emit8(0x66)
+        emit8(rex)
+        emit8(0x0F)
+        emit8(0xFE)
+        emit8(0xC0 | ((dst & 7) << 3) | (src & 7))
+    end
+end
