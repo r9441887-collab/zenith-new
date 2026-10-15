@@ -359,7 +359,21 @@ end
 # parseNum: codegen.cpp:6894-6907 — stoll(16 после 0x | stoll(10)), catch -> 0.
 # Окно (p,n) уже trim'нуто вызывающим (как в C++: trimStr внутри parseNum
 # повторяется, но на уже trim'нутом ничего не двигает).
-func cgAsmNum(p: int, n: int) -> int
+func cgAsmNum(p0: int, n0: int) -> int
+    # Пропуск ведущих пробелов/табов. Парсер (collectUntil) склеивает токены
+    # операнда пробелами -> "[ rbp - 32 ]"; C++ parseNum использует stoll, он
+    # пробелы пропускает, а наш старый разбор ломался на " 32" и давал 0
+    # (codegen.z эмитил [rbp+0] вместо [rbp-32] -> sys3 возвращал устаревший c).
+    var p: int = p0
+    var n: int = n0
+    while n > 0
+        var cc: int = peek8(p)
+        if cc != 32 && cc != 9
+            break
+        end
+        p = p + 1
+        n = n - 1
+    end
     if n > 0
         if peek8(p) == 45
             return 0 - cgAsmNum(p + 1, n - 1)
