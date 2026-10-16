@@ -6540,6 +6540,523 @@ func oIxRun()
     end
 end
 
+# =====================================================================
+# T2: ТРАНСПОН B ОДИН РАЗ ПЕРЕД ТРОЙНЫМ ЦИКЛОМ (PLAN_AUTOVEC.md)
+#
+# Распознаётся канонический matmul-костяк (форма tools/_bench.z):
+#   while r < n                       # O: тело ровно [ccDecl, ccWhile, rInc]
+#       var cc: int = 0
+#       while cc < n                  # тело ровно [accDecl, kDecl, kWhile, poke, ccInc]
+#           var acc: int = 0
+#           var k: int = 0
+#           while k < n               # тело ровно [acc-assign, k=k+1]
+#               acc = acc + peek32(argA) * peek32(BASE + (k * n + cc) * 4)
+#               k = k + 1
+#           end
+#           poke32(caddr, acc)
+#           cc = cc + 1
+#       end
+#       r = r + 1
+#   end
+#
+# ПЕРЕД O вставляется:  var bt = alloc(n*n*4) + двойной цикл
+#   bt[cc*n + k] = b[k*n + k -> tk/tcc: bt[tcc*n + tk] = BASE[tk*n + tcc]
+# ПОСЛЕ O:              free(bt)
+# В k-цикле argB `BASE + (k*n+cc)*4` заменяется на `bt + (cc*n+k)*4`.
+#
+# Тело matmul НЕ перестраивается: регистровый acc, c-store, порядок
+# сложений — всё на месте (поэтому здесь лучше, чем interchange,
+# который проиграл −23% на n=128 из-за c-RMW в inner-loop: см. A/B
+# в коммите). B по k становится СПЛОШНЫМ — подготовка к T3 (SIMD
+# dot-product). Стоимость: n² копий против n³ умножений (~0.8%).
+#
+# Строгие проверки ДО мутаций (только чтение): точная stmt-структура
+# (3/5/2), канонические `v = v + 1`, argB в точности
+# `BASE + ((k * n) + cc) * 4` с oSame(n) из условия O; BASE — локальный
+# N_IDENT, не перезаписываемый в гнезде (имена гнезда: r/cc/k/acc);
+# poke/cc-тела пинят запись только в c. N и BASE не ссылаются на
+# переменные гнезда. Гейт (3,3), гоняется ДО основных пассов (паттерн
+# первоначален); T1 в tier3 навешивает указатели-инкременты на k-цикл.
+# =====================================================================
+
+var gTpPreN: int = 0            # stmt'ы для вставки ПЕРЕД O
+var gTpPre: [8]int
+var gTpPostN: int = 0           # stmt'ы для вставки ПОСЛЕ O
+var gTpPost: [4]int
+var gTpCnt: int = 0             # счётчик имён __tpN
+
+# выражение — только арифметика (idents/литералы/unary/binary), без вызовов:
+# нет ни side-эффектов, ни косвенных чтений/записей
+func oTpArithQ(e: int) -> int
+    if e == 0
+        return 0
+    end
+    var t: int = azTag(e)
+    if t == N_IDENT || t == N_NUMBER || t == N_FLOAT || t == N_STRING
+        return 1
+    end
+    if t == N_UNARY
+        return oTpArithQ(azGet(e, 1))
+    end
+    if t == N_BINARY
+        if oTpArithQ(azGet(e, 0)) == 0
+            return 0
+        end
+        return oTpArithQ(azGet(e, 1))
+    end
+    return 0
+end
+
+# plain assign `name = ...` (без path/index)
+func oTpPlainQ(sid: int, name: int) -> int
+    if sid == 0 || azTag(sid) != N_ASSIGN
+        return 0
+    end
+    if azGet(sid, 1) != 0 || azGet(sid, 2) != 0 || azGet(sid, 3) != 0
+        return 0
+    end
+    if azStrEq(azGet(sid, 0), name) == 0
+        return 0
+    end
+    return 1
+end
+
+# канонический инкремент `name = name + 1`
+func oTpIncQ(sid: int, name: int) -> int
+    if oTpPlainQ(sid, name) == 0
+        return 0
+    end
+    var v: int = azGet(sid, 4)
+    if azTag(v) != N_BINARY || oOpIs(azGet(v, 2), "+") != 1
+        return 0
+    end
+    var l: int = azGet(v, 0)
+    var r: int = azGet(v, 1)
+    if azTag(l) == N_IDENT && azStrEq(azGet(l, 0), name) == 1
+        if azTag(r) == N_NUMBER && oNumVal(r) == 1
+            return 1
+        end
+    end
+    if azTag(r) == N_IDENT && azStrEq(azGet(r, 0), name) == 1
+        if azTag(l) == N_NUMBER && oNumVal(l) == 1
+            return 1
+        end
+    end
+    return 0
+end
+
+# вызов: field0 == lit, field1 == 0 (без квалификатора), точное число аргументов
+func oTpCallQ(e: int, lit: int, nargs: int) -> int
+    if e == 0 || azTag(e) != N_CALL
+        return 0
+    end
+    if azGet(e, 1) != 0
+        return 0
+    end
+    if azGet(e, 3) != nargs
+        return 0
+    end
+    return azStrLitEq(azGet(e, 0), lit)
+end
+
+func oTpArgs(e: int, i: int) -> int
+    return peek32(gSideBase + (azGet(e, 2) + i) * 4)
+end
+
+func oTpDistinct(a: int, b: int) -> int
+    if azStrEq(a, b) == 1
+        return 0
+    end
+    return 1
+end
+
+# свежее temp-имя "__tpN" (общий с T1 стиль; свой счётчик — префикс другой)
+func oTpNewName() -> int
+    sbInit()
+    sbAddLit("__tp")
+    var v: int = gTpCnt
+    gTpCnt = gTpCnt + 1
+    if v == 0
+        sbAddChar(48)
+    else
+        var d: [4]int
+        var dn: int = 0
+        while v > 0 && dn < 4
+            d[dn] = v % 10
+            v = v / 10
+            dn = dn + 1
+        end
+        var j: int = dn - 1
+        while j >= 0
+            sbAddChar(48 + d[j])
+            j = j - 1
+        end
+    end
+    return azStr(gSB, gSLen)
+end
+
+# BASE + (i1 * n + i2) * 4 — адрес элемента; baseE переезжает (не клон),
+# nE клонируется на каждый узел
+func oTpIdxE(baseE: int, i1: int, i2: int, nE: int) -> int
+    var a1: int = oMakeBinary(azStrLit("*"), oIvIdent(i1), oClone(nE))
+    var s1: int = oMakeBinary(azStrLit("+"), a1, oIvIdent(i2))
+    var m1: int = oMakeBinary(azStrLit("*"), s1, oMakeNum(4))
+    return oMakeBinary(azStrLit("+"), baseE, m1)
+end
+
+# вызов с 1/2 аргументами (окно args — через azList, как у парсера)
+func oTpMkCall(nm: int, a1: int) -> int
+    var c: int = azNew(N_CALL, 0)
+    azSet(c, 0, azStrLit(nm))
+    azSet(c, 1, 0)
+    azListBegin()
+    azListPush(a1)
+    azListEnd()
+    azSet(c, 2, gLStart)
+    azSet(c, 3, 1)
+    return c
+end
+
+func oTpMkCall2(nm: int, a1: int, a2: int) -> int
+    var c: int = azNew(N_CALL, 0)
+    azSet(c, 0, azStrLit(nm))
+    azSet(c, 1, 0)
+    azListBegin()
+    azListPush(a1)
+    azListPush(a2)
+    azListEnd()
+    azSet(c, 2, gLStart)
+    azSet(c, 3, 2)
+    return c
+end
+
+# ---- попытка трансформации одного while (matmul-костяк) ----
+func oTpTry(sid: int) -> int
+    gTpPreN = 0
+    gTpPostN = 0
+
+    # --- O: тело ровно [ccDecl, ccWhile, rInc] ---
+    var os: int = azGet(sid, 1)
+    var on: int = azGet(sid, 2)
+    if on != 3
+        return 0
+    end
+    var ccDecl: int = peek32(gSideBase + os * 4)
+    var ccWhile: int = peek32(gSideBase + (os + 1) * 4)
+    var rInc: int = peek32(gSideBase + (os + 2) * 4)
+    if ccDecl == 0 || azTag(ccDecl) != N_VARDECL
+        return 0
+    end
+    if ccWhile == 0 || azTag(ccWhile) != N_WHILE
+        return 0
+    end
+    if rInc == 0 || azTag(rInc) != N_ASSIGN
+        return 0
+    end
+    var rName: int = azGet(rInc, 0)
+    if oTpIncQ(rInc, rName) == 0
+        return 0
+    end
+    var oc: int = azGet(sid, 0)
+    if azTag(oc) != N_BINARY
+        return 0
+    end
+    var nE: int = azGet(oc, 1)
+    if oTpArithQ(nE) == 0
+        return 0
+    end
+    var ccName: int = azGet(ccDecl, 0)
+    if oTpDistinct(ccName, rName) == 0
+        return 0
+    end
+
+    # --- ccWhile: тело ровно [accDecl, kDecl, kWhile, pokeS, ccInc] ---
+    var cs: int = azGet(ccWhile, 1)
+    var cn: int = azGet(ccWhile, 2)
+    if cn != 5
+        return 0
+    end
+    var accDecl: int = peek32(gSideBase + cs * 4)
+    var kDecl: int = peek32(gSideBase + (cs + 1) * 4)
+    var kWhile: int = peek32(gSideBase + (cs + 2) * 4)
+    var pokeS: int = peek32(gSideBase + (cs + 3) * 4)
+    var ccInc: int = peek32(gSideBase + (cs + 4) * 4)
+    if accDecl == 0 || azTag(accDecl) != N_VARDECL
+        return 0
+    end
+    if kDecl == 0 || azTag(kDecl) != N_VARDECL
+        return 0
+    end
+    if kWhile == 0 || azTag(kWhile) != N_WHILE
+        return 0
+    end
+    if pokeS == 0 || azTag(pokeS) != N_EXPRSTMT
+        return 0
+    end
+    var accName: int = azGet(accDecl, 0)
+    var kName: int = azGet(kDecl, 0)
+    if oTpIncQ(ccInc, ccName) == 0
+        return 0
+    end
+    if oTpDistinct(ccName, kName) == 0 || oTpDistinct(ccName, accName) == 0
+        return 0
+    end
+    if oTpDistinct(kName, accName) == 0
+        return 0
+    end
+    if oTpDistinct(kName, rName) == 0 || oTpDistinct(accName, rName) == 0
+        return 0
+    end
+
+    # --- kWhile: тело ровно [acc-assign, k=k+1] ---
+    var ks: int = azGet(kWhile, 1)
+    var kn: int = azGet(kWhile, 2)
+    if kn != 2
+        return 0
+    end
+    var accAsg: int = peek32(gSideBase + ks * 4)
+    var kInc: int = peek32(gSideBase + (ks + 1) * 4)
+    if oTpIncQ(kInc, kName) == 0
+        return 0
+    end
+    if oTpPlainQ(accAsg, accName) == 0
+        return 0
+    end
+
+    # --- acc = acc + peek32(argA) * peek32(argB) ---
+    var plus: int = azGet(accAsg, 4)
+    if azTag(plus) != N_BINARY || oOpIs(azGet(plus, 2), "+") != 1
+        return 0
+    end
+    var accL: int = azGet(plus, 0)
+    if azTag(accL) != N_IDENT || azStrEq(azGet(accL, 0), accName) == 0
+        return 0
+    end
+    var star: int = azGet(plus, 1)
+    if azTag(star) != N_BINARY || oOpIs(azGet(star, 2), "*") != 1
+        return 0
+    end
+    var callA: int = azGet(star, 0)
+    var callB: int = azGet(star, 1)
+    if oTpCallQ(callA, "peek32", 1) == 0 || oTpCallQ(callB, "peek32", 1) == 0
+        return 0
+    end
+
+    # --- argB в точности: BASE + ((k * n) + cc) * 4, oSame(n) с условием O ---
+    var argB: int = oTpArgs(callB, 0)
+    if azTag(argB) != N_BINARY || oOpIs(azGet(argB, 2), "+") != 1
+        return 0
+    end
+    var baseE: int = azGet(argB, 0)
+    if azTag(baseE) != N_IDENT
+        return 0
+    end
+    var baseName: int = azGet(baseE, 0)
+    if oTpDistinct(baseName, rName) == 0 || oTpDistinct(baseName, ccName) == 0
+        return 0
+    end
+    if oTpDistinct(baseName, kName) == 0 || oTpDistinct(baseName, accName) == 0
+        return 0
+    end
+    var mul1: int = azGet(argB, 1)
+    if azTag(mul1) != N_BINARY || oOpIs(azGet(mul1, 2), "*") != 1
+        return 0
+    end
+    var num4: int = azGet(mul1, 1)
+    if azTag(num4) != N_NUMBER || oNumVal(num4) != 4
+        return 0
+    end
+    var plus1: int = azGet(mul1, 0)
+    if azTag(plus1) != N_BINARY || oOpIs(azGet(plus1, 2), "+") != 1
+        return 0
+    end
+    var ccId: int = azGet(plus1, 1)
+    if azTag(ccId) != N_IDENT || azStrEq(azGet(ccId, 0), ccName) == 0
+        return 0
+    end
+    var mul2: int = azGet(plus1, 0)
+    if azTag(mul2) != N_BINARY || oOpIs(azGet(mul2, 2), "*") != 1
+        return 0
+    end
+    var kId: int = azGet(mul2, 0)
+    if azTag(kId) != N_IDENT || azStrEq(azGet(kId, 0), kName) == 0
+        return 0
+    end
+    var n2: int = azGet(mul2, 1)
+    if oSame(n2, nE) == 0
+        return 0
+    end
+    # N не зависит от переменных гнезда (иначе транспон/размер считается не тем)
+    if oRefsName(nE, rName) == 1 || oRefsName(nE, ccName) == 1 || oRefsName(nE, kName) == 1 || oRefsName(nE, accName) == 1
+        return 0
+    end
+
+    # --- pokeS: poke32(caddr, acc); в гнезде пишется только c ---
+    var pokeC: int = azGet(pokeS, 0)
+    if oTpCallQ(pokeC, "poke32", 2) == 0
+        return 0
+    end
+    var caddr: int = oTpArgs(pokeC, 0)
+    var parg1: int = oTpArgs(pokeC, 1)
+    if oTpArithQ(caddr) == 0
+        return 0
+    end
+    if oRefsName(caddr, kName) == 1 || oRefsName(caddr, accName) == 1 || oRefsName(caddr, baseName) == 1
+        return 0
+    end
+    if azTag(parg1) != N_IDENT || azStrEq(azGet(parg1, 0), accName) == 0
+        return 0
+    end
+
+    # ================= все проверки пройдены: сборка =================
+    var btN: int = oTpNewName()
+    var tkN: int = oTpNewName()
+    var tccN: int = oTpNewName()
+
+    # 1) argB -> bt + (cc * n + k) * 4 (слот argB в аргументе callB)
+    var argBp: int = oTpIdxE(oIvIdent(btN), ccName, kName, nE)
+    poke32(gSideBase + azGet(callB, 2) * 4, argBp)
+
+    # 2) var bt = alloc(n * n * 4)
+    var szE: int = oMakeBinary(azStrLit("*"), oMakeBinary(azStrLit("*"), oClone(nE), oClone(nE)), oMakeNum(4))
+    var btDecl: int = azNew(N_VARDECL, 0)
+    azSet(btDecl, 0, btN)
+    azSet(btDecl, 7, oTpMkCall("alloc", szE))
+
+    # 3) var tk = 0
+    var tkDecl: int = azNew(N_VARDECL, 0)
+    azSet(tkDecl, 0, tkN)
+    azSet(tkDecl, 7, oMakeNum(0))
+
+    # 4) внутренний цикл по tcc: poke32(bt + (tcc*n+tk)*4, peek32(BASE + (tk*n+tcc)*4))
+    var srcE: int = oTpIdxE(baseE, tkN, tccN, nE)          # BASE переезжает сюда
+    var pokeTS: int = azNew(N_EXPRSTMT, 0)
+    azSet(pokeTS, 0, oTpMkCall2("poke32", oTpIdxE(oIvIdent(btN), tccN, tkN, nE), oTpMkCall("peek32", srcE)))
+    var tccInc: int = azNew(N_ASSIGN, 0)
+    azSet(tccInc, 0, tccN)
+    azSet(tccInc, 3, 0)
+    azSet(tccInc, 4, oMakeBinary(azStrLit("+"), oIvIdent(tccN), oMakeNum(1)))
+    var tccDecl: int = azNew(N_VARDECL, 0)
+    azSet(tccDecl, 0, tccN)
+    azSet(tccDecl, 7, oMakeNum(0))
+    var tccW: int = azNew(N_WHILE, 0)
+    azSet(tccW, 0, oMakeBinary(azStrLit("<"), oIvIdent(tccN), oClone(nE)))
+    azListBegin()
+    azListPush(pokeTS)
+    azListPush(tccInc)
+    azListEnd()
+    poke32(azFldAddr(tccW, 1), gLStart)
+    poke32(azFldAddr(tccW, 2), gLLen)
+
+    # 5) внешний цикл по tk: [tccDecl, tccW, tk=0 -> tkInc]
+    var tkInc: int = azNew(N_ASSIGN, 0)
+    azSet(tkInc, 0, tkN)
+    azSet(tkInc, 3, 0)
+    azSet(tkInc, 4, oMakeBinary(azStrLit("+"), oIvIdent(tkN), oMakeNum(1)))
+    var tkW: int = azNew(N_WHILE, 0)
+    azSet(tkW, 0, oMakeBinary(azStrLit("<"), oIvIdent(tkN), oClone(nE)))
+    azListBegin()
+    azListPush(tccDecl)
+    azListPush(tccW)
+    azListPush(tkInc)
+    azListEnd()
+    poke32(azFldAddr(tkW, 1), gLStart)
+    poke32(azFldAddr(tkW, 2), gLLen)
+
+    # 6) free(bt)
+    var freeS: int = azNew(N_EXPRSTMT, 0)
+    azSet(freeS, 0, oTpMkCall("free", oIvIdent(btN)))
+
+    # 7) вставка вокруг O (заполняет gTpPre/gTpPost, вставляет oTpBlock)
+    gTpPre[0] = btDecl
+    gTpPre[1] = tkDecl
+    gTpPre[2] = tkW
+    gTpPreN = 3
+    gTpPost[0] = freeS
+    gTpPostN = 1
+
+    gOSr = gOSr + 3
+    return 1
+end
+
+# (sa, la) — АДРЕСА полей (start,len), как у oIxBlock/oRemoveDeadStores
+func oTpBlock(sa: int, la: int)
+    var s0: int = peek32(sa)
+    var n0: int = peek32(la)
+    var i: int = 0
+    while i < n0
+        var sid: int = peek32(gSideBase + (s0 + i) * 4)
+        if sid != 0
+            var t: int = azTag(sid)
+            if t == N_WHILE
+                var ok: int = oTpTry(sid)
+                if ok == 1
+                    # вставить [pre..., sid, post...] в текущее окно
+                    azListBegin()
+                    var j: int = 0
+                    while j < i
+                        azListPush(peek32(gSideBase + (s0 + j) * 4))
+                        j = j + 1
+                    end
+                    j = 0
+                    while j < gTpPreN
+                        azListPush(gTpPre[j])
+                        j = j + 1
+                    end
+                    azListPush(sid)
+                    j = 0
+                    while j < gTpPostN
+                        azListPush(gTpPost[j])
+                        j = j + 1
+                    end
+                    j = i + 1
+                    while j < n0
+                        azListPush(peek32(gSideBase + (s0 + j) * 4))
+                        j = j + 1
+                    end
+                    azListEnd()
+                    poke32(sa, gLStart)
+                    poke32(la, gLLen)
+                    s0 = peek32(sa)
+                    n0 = peek32(la)
+                    # тело sid не тронуто (поля узла)
+                    oTpBlock(azFldAddr(sid, 1), azFldAddr(sid, 2))
+                    i = i + 1 + gTpPreN + gTpPostN
+                else
+                    oTpBlock(azFldAddr(sid, 1), azFldAddr(sid, 2))
+                    i = i + 1
+                end
+            else
+                if t == N_IF
+                    oTpBlock(azFldAddr(sid, 1), azFldAddr(sid, 2))
+                    oTpBlock(azFldAddr(sid, 3), azFldAddr(sid, 4))
+                end
+                if t == N_FOR
+                    oTpBlock(azFldAddr(sid, 4), azFldAddr(sid, 5))
+                end
+                if t == N_LOOP
+                    oTpBlock(azFldAddr(sid, 0), azFldAddr(sid, 1))
+                end
+                i = i + 1
+            end
+        else
+            i = i + 1
+        end
+    end
+end
+
+func oTpRun()
+    gTpCnt = 0
+    var i: int = 0
+    while i < gFuncN
+        var fn: int = gFuncIds[i]
+        if azGet(fn, 11) == 0
+            oTpBlock(azNodeAddr(fn) + 44, azNodeAddr(fn) + 48)
+        end
+        i = i + 1
+    end
+end
+
 func oOptRun(level: int, allowPow2: int, isLib: int, koDriver: int, arch: int) -> int
     oTabReset()
     gOAllowPow2 = allowPow2
@@ -6566,6 +7083,12 @@ func oOptRun(level: int, allowPow2: int, isLib: int, koDriver: int, arch: int) -
     end
     oFnUserBuild()
     oGlSetBuild()
+
+    # T2: транспон B (alloc bt + копия n*n, argB -> bt) — ДО основных пассов,
+    # пока матmul-костяк первоначален; T1 в tier3 доберёт k-цикл.
+    if oAxisHas(3, 3) == 1
+        oTpRun()
+    end
 
     # tier2 (R|S): tiny-inlining — растит стек/кадр, но убирает вызовы
     if oAxisHas(3, 2) == 1 && oConflictSkip(1, 3) == 0
