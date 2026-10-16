@@ -7223,6 +7223,10 @@ func cgEmitCallBody(c: int) -> int
             if cgTrySoundCall(c) == 1
                 return cgLinResReg
             end
+            # T3: SIMD dot-product __vdot (генерирует opt.z oVdRun)
+            if cgTryVdotCall(c) == 1
+                return cgLinResReg
+            end
             # codegen.cpp:5593..5613 — tls/js/disasm живут ВНЕ блока
             # appType == Linux (там Console || GUI || Linux), но для .z
             # бэкенда условия сводятся к cgKoDriver(): архитектура у нас
@@ -16272,6 +16276,121 @@ func cgTrySoundCall(c: int) -> int
     return 1
 end
 
+
+# =====================================================================
+# T3: __vdot(pa, pb, cnt, acc0) -> int — SIMD dot-product, накопление
+# суммы произведений двух СПЛОШНЫХ int32-потоков в int64-аккумулятор.
+#
+# Генерируется selfhost-оптимизатором (opt.z oVdRun) вместо k-цикла
+# matmul после T2 (B транспонирован -> сплошной). Форма аргументов
+# гарантируется оптимизатором: pa/pb чистая арифметика, cnt = n - k
+# (знаковое, может быть <=0 -> результат acc0), acc0 = acc.
+#
+# Код: xmm7 = acc0; пока cnt>=2: movdqu(16Б) x2 -> pshufd(0xD8) ->
+# pmuldq (SSE4.1: 2 знаковых int32 -> 2 int64, БЕЗ 32-битного
+# переполнения, в отличие от pmulld+paddd) -> paddq в xmm7; хвост
+# cnt%2 скалярно (movsxd+imul, продукты в xmm7 через movq+paddq);
+# в конце горизонтальное суммирование 2-х 64-битных линий -> rax.
+#
+# Пул gp ограничен {rax..rdi}<8 (спилл внешних регистров перед
+# генерацией — как у звука), xmm под caller-save. Эпилог зеркалит
+# cgTrySoundCall: результат в rax -> регистр аллокатора, cgLinResReg.
+# Работает только на x86-64 Linux-ветке (диспетч внутри cgIsLinux).
+# =====================================================================
+func cgTryVdotCall(c: int) -> int
+    if cgCallArgc(c) != 4
+        return 0
+    end
+    if cgStrIs(cgF(c, 0), "__vdot") == 0
+        return 0
+    end
+
+    var saved: int = cgRegsUsed
+    spillRegs()
+    cgRegsUsed = 0
+
+    # аргументы чистые (гарантия оптимизатора) -> порядок произволен:
+    # сначала acc0 в xmm7, чтобы rax был свободен под pa
+    var rAcc: int = cgEmitExpr(cgCallArg(c, 3))
+    emitMovqXmmFromGp(7, rAcc)
+    freeReg(rAcc)
+    var rPa: int = cgEmitExpr(cgCallArg(c, 0))
+    var rPb: int = cgEmitExpr(cgCallArg(c, 1))
+    var rCnt: int = cgEmitExpr(cgCallArg(c, 2))
+    var rT1: int = allocReg()
+    if rT1 < 0
+        rT1 = 5
+    end
+    var rT2: int = allocReg()
+    if rT2 < 0
+        rT2 = 4
+    end
+
+    var vecL: int = newLabel()
+    var tailL: int = newLabel()
+    var tloopL: int = newLabel()
+    var doneL: int = newLabel()
+
+    # if cnt < 2 -> хвост (знаковое)
+    emitCmpImm8(rCnt, 2)
+    emitJccRaw(0x8C, tailL)
+
+    emitLabel(vecL)
+    emitMovdquLoadS(0, rPa)          # xmm0 = [pa]
+    emitMovdquLoadS(1, rPb)          # xmm1 = [pb]
+    emitPshufd(0, 0, 0xD8)           # слоты 0,1 в позиции 0,2 под pmuldq
+    emitPshufd(1, 1, 0xD8)
+    emitPmuldq(0, 1)                 # xmm0 = 2 знаковых продукта int64
+    emitPaddq(7, 0)                  # acc += ...
+    emitAddImm8(rPa, 8)
+    emitAddImm8(rPb, 8)
+    emitSubImm8(rCnt, 2)
+    emitCmpImm8(rCnt, 2)
+    emitJccRaw(0x8D, vecL)           # jge vec
+
+    emitLabel(tailL)
+    emitTestSelf(rCnt)
+    emitJccRaw(0x8E, doneL)          # jle done (cnt<=0)
+    emitLabel(tloopL)
+    emitMovsxd(rT1, rPa)             # movsxd rT1, dword [pa]
+    emitMovsxd(rT2, rPb)
+    emitImulRR(rT1, rT2)             # продукт int64
+    emitMovqXmmFromGp(2, rT1)        # -> xmm2
+    emitPaddq(7, 2)                  # acc += продукт
+    emitAddImm8(rPa, 8)
+    emitAddImm8(rPb, 8)
+    emitSubImm8(rCnt, 1)
+    emitTestSelf(rCnt)
+    emitJccRaw(0x8F, tloopL)         # jg tloop
+
+    emitLabel(doneL)
+    # горизонтальный reduce: xmm7 = [s0,s1] -> s0+s1
+    emitMovdqaReg(0, 7)
+    emitPsrldqImm(0, 8)              # xmm0 >>= 64 бит
+    emitPaddq(7, 0)
+    emitMovqGpFromXmm(0, 7)          # rax = acc (int64)
+
+    # общий выход (зеркало cgTrySoundCall): результат в rax ->
+    # регистр аллокатора, восстановление спилла
+    cgRegsUsed = 0
+    freeReg(1)
+    freeReg(2)
+    freeReg(3)
+    var r: int = allocReg()
+    if r != 0
+        emitMovReg(r, 0)
+        freeReg(0)
+    end
+    cgRegsUsed = (saved & ~(1 << r))
+    reloadRegs()
+    cgRegsUsed = (saved | (1 << r))
+    if r < 0
+        cgLinResReg = 0
+    else
+        cgLinResReg = r
+    end
+    return 1
+end
 
 # =====================================================================
 # Autovectorization tranche v1: detect a safe element-wise int loop

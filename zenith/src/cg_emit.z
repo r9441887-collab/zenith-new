@@ -3145,3 +3145,115 @@ func emitPaddq(dst: int, src: int)
         emit8(0xC0 | ((dst & 7) << 3) | (src & 7))
     end
 end
+
+# =====================================================================
+# T3 (SIMD dot-product __vdot): хелперы. Все gp-операнды — только из
+# пула аллокатора {rax,rcx,rdx,rbx,rsi,rdi} (все <8, без rsp/rbp),
+# xmm — <8: REX/SIB не нужны (кроме movq, где нужен REX.W).
+# =====================================================================
+
+# movdqu xmm, [base] — загрузка 16 байт по указателю (без смещения/масштаба)
+func emitMovdquLoadS(xmm: int, base: int)
+    emit8(0xF3)
+    emit8(0x0F)
+    emit8(0x6F)
+    emit8(((xmm & 7) << 3) | (base & 7))
+end
+
+# pshufd dst, src, imm8: 66 0F 70 /r ib — reg-поле = DST
+func emitPshufd(dst: int, src: int, imm: int)
+    emit8(0x66)
+    emit8(0x0F)
+    emit8(0x70)
+    emit8(0xC0 | ((dst & 7) << 3) | (src & 7))
+    emit8(imm)
+end
+
+# pmuldq dst, src (SSE4.1): 66 0F 38 28 /r — знаковые 2×(int32->int64)
+# из слотов 0 и 2 каждой xmm-пары
+func emitPmuldq(dst: int, src: int)
+    emit8(0x66)
+    emit8(0x0F)
+    emit8(0x38)
+    emit8(0x28)
+    emit8(0xC0 | ((dst & 7) << 3) | (src & 7))
+end
+
+# psrldq dst, imm8: 66 0F 73 /3 ib (dst в поле rm)
+func emitPsrldqImm(dst: int, imm: int)
+    emit8(0x66)
+    emit8(0x0F)
+    emit8(0x73)
+    emit8(0xD8 | (dst & 7))
+    emit8(imm)
+end
+
+# movdqa dst, src: 66 0F 6F /r — reg-поле = DST (dst <- src)
+func emitMovdqaReg(dst: int, src: int)
+    emit8(0x66)
+    emit8(0x0F)
+    emit8(0x6F)
+    emit8(0xC0 | ((dst & 7) << 3) | (src & 7))
+end
+
+# movq xmm, r64: 66 REX.W 0F 6E /r (legacy-префикс первым, REX перед 0F)
+func emitMovqXmmFromGp(xmm: int, gp: int)
+    emit8(0x66)
+    emit8(0x48)
+    emit8(0x0F)
+    emit8(0x6E)
+    emit8(0xC0 | ((xmm & 7) << 3) | (gp & 7))
+end
+
+# movq r64, xmm: 66 REX.W 0F 7E /r
+func emitMovqGpFromXmm(gp: int, xmm: int)
+    emit8(0x66)
+    emit8(0x48)
+    emit8(0x0F)
+    emit8(0x7E)
+    emit8(0xC0 | ((xmm & 7) << 3) | (gp & 7))
+end
+
+# add/sub/cmp r64, imm8: 48 83 /0|/5|/7 ib
+func emitAddImm8(r: int, v: int)
+    emit8(0x48)
+    emit8(0x83)
+    emit8(0xC0 | (r & 7))
+    emit8(v)
+end
+
+func emitSubImm8(r: int, v: int)
+    emit8(0x48)
+    emit8(0x83)
+    emit8(0xE8 | (r & 7))
+    emit8(v)
+end
+
+func emitCmpImm8(r: int, v: int)
+    emit8(0x48)
+    emit8(0x83)
+    emit8(0xF8 | (r & 7))
+    emit8(v)
+end
+
+# test r, r: 48 85 /r (для jle/jg по знаку счётчика)
+func emitTestSelf(r: int)
+    emit8(0x48)
+    emit8(0x85)
+    emit8(0xC0 | ((r & 7) << 3) | (r & 7))
+end
+
+# movsxd r64, dword [base]: 48 63 /r (mod=00; base из пула != rsp/rbp)
+func emitMovsxd(r: int, base: int)
+    emit8(0x48)
+    emit8(0x63)
+    emit8(((r & 7) << 3) | (base & 7))
+end
+
+# imul r64, r64: 48 0F AF /r
+func emitImulRR(dst: int, src: int)
+    emit8(0x48)
+    emit8(0x0F)
+    emit8(0xAF)
+    emit8(0xC0 | ((dst & 7) << 3) | (src & 7))
+end

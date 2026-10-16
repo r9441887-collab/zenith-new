@@ -7057,6 +7057,213 @@ func oTpRun()
     end
 end
 
+# =====================================================================
+# T3: SIMD DOT-PRODUCT — замена k-цикла matmul на вызов __vdot
+#
+# Распознаёт k-цикл (после T2, ДО T1) вида:
+#     while k < N
+#         acc = acc + peek32(argA) * peek32(argB)
+#         k = k + 1
+#     end
+# где argA и argB — СПЛОШНЫЕ int32-потоки по k: BASE + ((INV) + k) * 4
+# (INV/BASE чистая арифметика, не зависят от k/acc — ровно то, что
+# даёт T2: a+(r*n+k)*4 и bt+(cc*n+k)*4) и заменяет ВЕСЬ цикл на
+#     acc = __vdot(argA, argB, N - k, acc)
+# (argA/argB переезжают из умирающих peek32-обёрток, N — правая часть
+# условия, знаковое: cnt<=0 корректно даёт 0 итераций -> acc0).
+# Эмиссия SIMD — cg_expr.z cgTryVdotCall (pmuldq+paddq, хвост,
+# reduce). Слагаемое/условия чистые -> порядок вычислений безопасен.
+#
+# Порядок в tier3: oVdRun() ДО oIxRun() — vdot потребляет сырой
+# (до-T1) вид цикла; T1 на этот цикл больше не срабатывает (не нужен).
+# При --speed (ось S) oPullPow2 может превратить *4 в <<2 и форма
+# перестанет матчиться — v1 рассчитан на -3r (бенчмарки).
+# =====================================================================
+
+# argX = BASE + ((INV) + k) * 4 — сплошной поток; INV/BASE без k/acc
+func oVdStreamQ(e: int, kName: int, accName: int) -> int
+    if azTag(e) != N_BINARY || oOpIs(azGet(e, 2), "+") != 1
+        return 0
+    end
+    var baseE: int = azGet(e, 0)
+    if oTpArithQ(baseE) == 0
+        return 0
+    end
+    if oRefsName(baseE, kName) == 1 || oRefsName(baseE, accName) == 1
+        return 0
+    end
+    var mul1: int = azGet(e, 1)
+    # промежуточные пассы конвертируют x*4 -> x<<2 (а T2 до пассов видит *4):
+    # принимаем обе формы шага 4 байта
+    var okStep: int = 0
+    if azTag(mul1) == N_BINARY
+        var mop: int = azGet(mul1, 2)
+        var mr: int = azGet(mul1, 1)
+        if azTag(mr) == N_NUMBER
+            if oOpIs(mop, "*") == 1 && oNumVal(mr) == 4
+                okStep = 1
+            end
+            if oOpIs(mop, "<<") == 1 && oNumVal(mr) == 2
+                okStep = 1
+            end
+        end
+    end
+    if okStep == 0
+        return 0
+    end
+    var pl: int = azGet(mul1, 0)
+    if azTag(pl) != N_BINARY || oOpIs(azGet(pl, 2), "+") != 1
+        return 0
+    end
+    var inv: int = azGet(pl, 0)
+    if oTpArithQ(inv) == 0
+        return 0
+    end
+    if oRefsName(inv, kName) == 1 || oRefsName(inv, accName) == 1
+        return 0
+    end
+    var kid: int = azGet(pl, 1)
+    if azTag(kid) != N_IDENT || azStrEq(azGet(kid, 0), kName) == 0
+        return 0
+    end
+    return 1
+end
+
+# slot — адрес слота while в родительском окне (для замены на assign)
+func oVdTry(sid: int, slot: int) -> int
+    # тело ровно [acc-assign, k=k+1]
+    var bs: int = azGet(sid, 1)
+    var bn: int = azGet(sid, 2)
+    if bn != 2
+        return 0
+    end
+    var accAsg: int = peek32(gSideBase + bs * 4)
+    var kInc: int = peek32(gSideBase + (bs + 1) * 4)
+
+    # условие `k < N`
+    var cond: int = azGet(sid, 0)
+    if azTag(cond) != N_BINARY || oOpIs(azGet(cond, 2), "<") != 1
+        return 0
+    end
+    if kInc == 0 || azTag(kInc) != N_ASSIGN
+        return 0
+    end
+    var kName: int = azGet(kInc, 0)
+    if oTpIncQ(kInc, kName) == 0
+        return 0
+    end
+    var cl: int = azGet(cond, 0)
+    if azTag(cl) != N_IDENT || azStrEq(azGet(cl, 0), kName) == 0
+        return 0
+    end
+    var nC: int = azGet(cond, 1)
+    if oTpArithQ(nC) == 0 || oRefsName(nC, kName) == 1
+        return 0
+    end
+
+    # acc = acc + peek32(A) * peek32(B)
+    if accAsg == 0 || azTag(accAsg) != N_ASSIGN
+        return 0
+    end
+    if azGet(accAsg, 1) != 0 || azGet(accAsg, 2) != 0 || azGet(accAsg, 3) != 0
+        return 0
+    end
+    var accName: int = azGet(accAsg, 0)
+    var plus: int = azGet(accAsg, 4)
+    if azTag(plus) != N_BINARY || oOpIs(azGet(plus, 2), "+") != 1
+        return 0
+    end
+    var accL: int = azGet(plus, 0)
+    if azTag(accL) != N_IDENT || azStrEq(azGet(accL, 0), accName) == 0
+        return 0
+    end
+    var star: int = azGet(plus, 1)
+    if azTag(star) != N_BINARY || oOpIs(azGet(star, 2), "*") != 1
+        return 0
+    end
+    var callA: int = azGet(star, 0)
+    var callB: int = azGet(star, 1)
+    if oTpCallQ(callA, "peek32", 1) == 0 || oTpCallQ(callB, "peek32", 1) == 0
+        return 0
+    end
+    var argA: int = oTpArgs(callA, 0)
+    var argB: int = oTpArgs(callB, 0)
+    if oVdStreamQ(argA, kName, accName) == 0
+        return 0
+    end
+    if oVdStreamQ(argB, kName, accName) == 0
+        return 0
+    end
+
+    # ==== мутация: while -> acc = __vdot(argA, argB, N - k, acc) ====
+    var cnt: int = oMakeBinary(azStrLit("-"), oClone(nC), oIvIdent(kName))
+    var call: int = azNew(N_CALL, 0)
+    azSet(call, 0, azStrLit("__vdot"))
+    azSet(call, 1, 0)
+    azListBegin()
+    azListPush(argA)
+    azListPush(argB)
+    azListPush(cnt)
+    azListPush(accL)
+    azListEnd()
+    azSet(call, 2, gLStart)
+    azSet(call, 3, 4)
+    var na: int = azNew(N_ASSIGN, 0)
+    azSet(na, 0, accName)
+    azSet(na, 3, 0)
+    azSet(na, 4, call)
+    poke32(slot, na)
+    gOSr = gOSr + 3
+    return 1
+end
+
+# (sa, la) — АДРЕСА полей (как oTpBlock/oIxBlock)
+func oVdBlock(sa: int, la: int)
+    var s0: int = peek32(sa)
+    var n0: int = peek32(la)
+    var i: int = 0
+    while i < n0
+        var sid: int = peek32(gSideBase + (s0 + i) * 4)
+        if sid != 0
+            var t: int = azTag(sid)
+            if t == N_WHILE
+                var slot: int = gSideBase + (s0 + i) * 4
+                if oVdTry(sid, slot) == 1
+                    i = i + 1
+                else
+                    oVdBlock(azFldAddr(sid, 1), azFldAddr(sid, 2))
+                    i = i + 1
+                end
+            else
+                if t == N_IF
+                    oVdBlock(azFldAddr(sid, 1), azFldAddr(sid, 2))
+                    oVdBlock(azFldAddr(sid, 3), azFldAddr(sid, 4))
+                end
+                if t == N_FOR
+                    oVdBlock(azFldAddr(sid, 4), azFldAddr(sid, 5))
+                end
+                if t == N_LOOP
+                    oVdBlock(azFldAddr(sid, 0), azFldAddr(sid, 1))
+                end
+                i = i + 1
+            end
+        else
+            i = i + 1
+        end
+    end
+end
+
+func oVdRun()
+    var i: int = 0
+    while i < gFuncN
+        var fn: int = gFuncIds[i]
+        if azGet(fn, 11) == 0
+            oVdBlock(azNodeAddr(fn) + 44, azNodeAddr(fn) + 48)
+        end
+        i = i + 1
+    end
+end
+
 func oOptRun(level: int, allowPow2: int, isLib: int, koDriver: int, arch: int) -> int
     oTabReset()
     gOAllowPow2 = allowPow2
@@ -7164,6 +7371,7 @@ func oOptRun(level: int, allowPow2: int, isLib: int, koDriver: int, arch: int) -
     end
     # T1: индексная силовая-редукция аффинных индексов в while-циклах
     if oAxisHas(3, 3) == 1
+        oVdRun()
         oIxRun()
     end
     oDce(koDriver)
