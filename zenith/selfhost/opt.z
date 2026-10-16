@@ -6770,21 +6770,31 @@ func oTpTry(sid: int) -> int
         return 0
     end
 
-    # --- ccWhile: тело ровно [accDecl, kDecl, kWhile, pokeS, ccInc] ---
+    # --- T2.1: ccWhile: тело [d0, d1, kWhile, pokeS, (extra), ccInc] ---
+    # Принимаем ОБЕ формы: 5 stmt'ов (tools/_bench.z: [accDecl, kDecl, ...])
+    # и 6 (tools/_speedbench.z: [kDecl, sumDecl, ..., acc += sum&mask, ...]):
+    # порядок decl'ов НЕ фиксирован — имена опознаём через канонический kInc.
     var cs: int = azGet(ccWhile, 1)
     var cn: int = azGet(ccWhile, 2)
-    if cn != 5
+    if cn != 5 && cn != 6
         return 0
     end
-    var accDecl: int = peek32(gSideBase + cs * 4)
-    var kDecl: int = peek32(gSideBase + (cs + 1) * 4)
+    var d0: int = peek32(gSideBase + cs * 4)
+    var d1: int = peek32(gSideBase + (cs + 1) * 4)
     var kWhile: int = peek32(gSideBase + (cs + 2) * 4)
     var pokeS: int = peek32(gSideBase + (cs + 3) * 4)
-    var ccInc: int = peek32(gSideBase + (cs + 4) * 4)
-    if accDecl == 0 || azTag(accDecl) != N_VARDECL
+    var extra: int = 0
+    var ccInc: int = 0
+    if cn == 5
+        ccInc = peek32(gSideBase + (cs + 4) * 4)
+    else
+        extra = peek32(gSideBase + (cs + 4) * 4)
+        ccInc = peek32(gSideBase + (cs + 5) * 4)
+    end
+    if d0 == 0 || azTag(d0) != N_VARDECL
         return 0
     end
-    if kDecl == 0 || azTag(kDecl) != N_VARDECL
+    if d1 == 0 || azTag(d1) != N_VARDECL
         return 0
     end
     if kWhile == 0 || azTag(kWhile) != N_WHILE
@@ -6793,8 +6803,41 @@ func oTpTry(sid: int) -> int
     if pokeS == 0 || azTag(pokeS) != N_EXPRSTMT
         return 0
     end
-    var accName: int = azGet(accDecl, 0)
-    var kName: int = azGet(kDecl, 0)
+    if ccInc == 0 || azTag(ccInc) != N_ASSIGN
+        return 0
+    end
+    if extra != 0 && azTag(extra) != N_ASSIGN
+        return 0
+    end
+
+    # --- kWhile: тело ровно [acc-assign, k=k+1]; имя k — из kInc ---
+    var ks: int = azGet(kWhile, 1)
+    var kn: int = azGet(kWhile, 2)
+    if kn != 2
+        return 0
+    end
+    var accAsg: int = peek32(gSideBase + ks * 4)
+    var kInc: int = peek32(gSideBase + (ks + 1) * 4)
+    if kInc == 0 || azTag(kInc) != N_ASSIGN
+        return 0
+    end
+    var kName: int = azGet(kInc, 0)
+    if oTpIncQ(kInc, kName) == 0
+        return 0
+    end
+
+    # второй decl — аккумулятор k-цикла (k-decl сам — нет)
+    var accName: int = 0
+    if azStrEq(azGet(d0, 0), kName) == 1
+        accName = azGet(d1, 0)
+    else
+        if azStrEq(azGet(d1, 0), kName) == 1
+            accName = azGet(d0, 0)
+        end
+    end
+    if accName == 0
+        return 0
+    end
     if oTpIncQ(ccInc, ccName) == 0
         return 0
     end
@@ -6805,18 +6848,6 @@ func oTpTry(sid: int) -> int
         return 0
     end
     if oTpDistinct(kName, rName) == 0 || oTpDistinct(accName, rName) == 0
-        return 0
-    end
-
-    # --- kWhile: тело ровно [acc-assign, k=k+1] ---
-    var ks: int = azGet(kWhile, 1)
-    var kn: int = azGet(kWhile, 2)
-    if kn != 2
-        return 0
-    end
-    var accAsg: int = peek32(gSideBase + ks * 4)
-    var kInc: int = peek32(gSideBase + (ks + 1) * 4)
-    if oTpIncQ(kInc, kName) == 0
         return 0
     end
     if oTpPlainQ(accAsg, accName) == 0
@@ -6906,6 +6937,38 @@ func oTpTry(sid: int) -> int
     end
     if azTag(parg1) != N_IDENT || azStrEq(azGet(parg1, 0), accName) == 0
         return 0
+    end
+
+    # --- T2.1: extra-stmt (6-форма): внешний acc += f(внутр. sum) ---
+    # Читает финальный sum (сохраняется при T3: sum = __vdot(...) стоит до
+    # poke и extra — порядок stmt'ов не меняется), пишет внешнее имя.
+    # Запреты: писать {k, acc(внутр.), cc, r, BASE} и переменные условия N;
+    # читать k (после T3 k-инкремент исчезает вместе с циклом — значение k
+    # после __vdot не определено!); вызовы в значении (чистая арифметика).
+    if extra != 0
+        if azGet(extra, 1) != 0 || azGet(extra, 2) != 0 || azGet(extra, 3) != 0
+            return 0
+        end
+        var exName: int = azGet(extra, 0)
+        if oTpDistinct(exName, kName) == 0 || oTpDistinct(exName, accName) == 0
+            return 0
+        end
+        if oTpDistinct(exName, ccName) == 0 || oTpDistinct(exName, rName) == 0
+            return 0
+        end
+        if oTpDistinct(exName, baseName) == 0
+            return 0
+        end
+        var exVal: int = azGet(extra, 4)
+        if oTpArithQ(exVal) == 0
+            return 0
+        end
+        if oRefsName(exVal, kName) == 1
+            return 0
+        end
+        if oRefsName(nE, exName) == 1
+            return 0
+        end
     end
 
     # ================= все проверки пройдены: сборка =================
