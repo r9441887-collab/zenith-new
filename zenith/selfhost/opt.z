@@ -5707,6 +5707,839 @@ func oShiftCompose()
     oNewPass(1)
 end
 
+# =====================================================================
+# T1: ИНДЕКСНАЯ СИЛОВАЯ-РЕДУКЦИЯ (induction-variable strength reduction)
+#
+# Цель — inner-loop матричных умножений вида
+#     while k < n
+#         acc = acc + peek32(a + (r * n + k) * 4) * peek32(b + (k * n + cc) * 4)
+#         k = k + 1
+#     end
+# где индексные выражения — аффинные по k: E(k) = C*k + D (C,D не зависят от k).
+# Каждое такое E заменяется temp-переменной:
+#     var __ixN = E            # перед while (со значением k на входе)
+#     ... E -> __ixN ...       # в теле (включая вложенные конструкции)
+#     __ixN = __ixN + C        # в конец тела (после k = k + 1)
+# Тем inner-loop теряет по 2-3 imul на итерацию (пересчёт (r*n+k)*4,
+# (k*n+cc)*4) — остаётся один add на temp.
+#
+# Условия безопасности (всё проверяется ДО мутаций):
+#   - последний statement тела — канонический инкремент `k = k + 1`;
+#   - кроме него никто не пишет в k (включая вложенные for с тем же именем);
+#   - никто не пишет в имена, входящие в E/C (кроме k);
+#   - ни одно имя E не взято через `&` в текущей функции (нет алиасинга);
+#   - ни одно имя E не является глобалом (вызовы не могли бы его менять);
+#   - в теле нет return/break/continue/switch/asm на уровне нашего цикла
+#     (иначе добавленный инкремент мог бы не выполниться);
+#   - только фикс-конструкции: выражения-кандидаты максимальны (замена
+#     внешнего аффинного узла, без спуска внутрь), bare `k` не заменяется.
+#
+# Вставка в блоки — через azList* (как oRemoveDeadStores): окно списка
+# пересобирается в хвосте side-секции, поля (start,len) перезаписываются.
+# =====================================================================
+
+var gOIvC: int = 0           # коэффициент, возвращаемый oIvCls (глобально: .z без out-параметров)
+var gIXK: int = 0            # имя переменной цикла (strId)
+var gIXLid: int = 0          # id канонического `k = k + 1`
+var gIXN: int = 0            # число найденных аффинных выражений
+var gIXSlot: [64]int         # адреса слотов под будущий ident(temp)
+var gIXNode: [64]int         # сами E (переезжают в init нового N_VARDECL)
+var gIXCoef: [64]int         # коэффициенты C = dE/dk
+var gIXVd: [64]int           # созданные N_VARDECL (вставляются перед while)
+var gIXInc: [64]int          # созданные инкременты (в конец тела)
+var gIXNm: [128]int          # все имена, на которые ссылаются E (для проверок)
+var gIXNmN: int = 0
+var gIXAbort: int = 0        # встретили switch в теле -> отмена кандидата
+var gIXEsc: [32]int          # имена, взятые через & в текущей функции
+var gIXEscN: int = 0
+var gIXNo: int = 0           # в функции есть switch/asm -> функция непригодна
+var gIXCnt: int = 0          # счётчик имён __ixN
+
+# temp-имя "__ix<n>" через общий строкостроитель парсера (sb*)
+func oIvNewName() -> int
+    sbInit()
+    sbAddLit("__ix")
+    var v: int = gIXCnt
+    gIXCnt = gIXCnt + 1
+    if v == 0
+        sbAddChar(48)
+    else
+        var d: [4]int
+        var dn: int = 0
+        while v > 0 && dn < 4
+            d[dn] = v % 10
+            v = v / 10
+            dn = dn + 1
+        end
+        var j: int = dn - 1
+        while j >= 0
+            sbAddChar(48 + d[j])
+            j = j - 1
+        end
+    end
+    return azStr(gSB, gSLen)
+end
+
+func oIvIdent(nm: int) -> int
+    var idn: int = azNew(N_IDENT, 0)
+    azSet(idn, 0, nm)
+    return idn
+end
+
+# уже наш temp? (пропуск stmt, перестроенных трансформацией вложенного цикла)
+func oIvTempQ(name: int) -> int
+    var n: int = azStrLen(name)
+    if n < 4
+        return 0
+    end
+    var p: int = azStrPtr(name)
+    if peek8(p) != 95 || peek8(p + 1) != 95 || peek8(p + 2) != 105 || peek8(p + 3) != 120
+        return 0
+    end
+    return 1
+end
+
+# ---- свёртка коэффициентов (та же осторожность, что у oMakeBinary-правил) ----
+func oSrMulN(a: int, b: int) -> int
+    var na: int = oIsConstInt(a)
+    var va: int = gOI64
+    var nb: int = oIsConstInt(b)
+    var vb: int = gOI64
+    if na == 1 && nb == 1
+        return oMakeNum(va * vb)
+    end
+    if na == 1 && va == 1
+        return b
+    end
+    if nb == 1 && vb == 1
+        return a
+    end
+    return oMakeBinary(azStrLit("*"), a, b)
+end
+
+func oSrAddN(a: int, b: int) -> int
+    var na: int = oIsConstInt(a)
+    var va: int = gOI64
+    var nb: int = oIsConstInt(b)
+    var vb: int = gOI64
+    if na == 1 && nb == 1
+        return oMakeNum(va + vb)
+    end
+    if na == 1 && va == 0
+        return b
+    end
+    if nb == 1 && vb == 0
+        return a
+    end
+    return oMakeBinary(azStrLit("+"), a, b)
+end
+
+func oSrSubN(a: int, b: int) -> int
+    var na: int = oIsConstInt(a)
+    var va: int = gOI64
+    var nb: int = oIsConstInt(b)
+    var vb: int = gOI64
+    if na == 1 && nb == 1
+        return oMakeNum(va - vb)
+    end
+    if nb == 1 && vb == 0
+        return a
+    end
+    return oMakeBinary(azStrLit("-"), a, b)
+end
+
+func oSrNegN(a: int) -> int
+    if oIsConstInt(a) == 1
+        return oMakeNum(0 - gOI64)
+    end
+    return oMakeUnary(azStrLit("-"), a)
+end
+
+# oIvCls: класс выражения относительно gIXK:
+#   0 = INV  (не зависит от k), 1 = AFFINE (C*k + D), 2 = NA (не аффинно).
+# mk=1 — строит узел коэффициента в gOIvC (узлы E при этом переезжают в
+# init VARDECL, поэтому в coef клонируются субдеревья E: oClone).
+func oIvCls(e: int, mk: int) -> int
+    if e == 0
+        return 0
+    end
+    if oRefsName(e, gIXK) == 0
+        return 0
+    end
+    var t: int = azTag(e)
+    if t == N_IDENT
+        if mk == 1
+            gOIvC = oMakeNum(1)
+        end
+        return 1
+    end
+    if t == N_UNARY
+        if oOpIs(azGet(e, 0), "-") == 1
+            var cu: int = oIvCls(azGet(e, 1), mk)
+            if cu == 1
+                if mk == 1
+                    gOIvC = oSrNegN(gOIvC)
+                end
+                return 1
+            end
+            return cu
+        end
+        if oIvCls(azGet(e, 1), mk) == 0
+            return 0
+        end
+        return 2
+    end
+    if t == N_BINARY
+        var l: int = azGet(e, 0)
+        var r: int = azGet(e, 1)
+        var op: int = azGet(e, 2)
+        var cl: int = oIvCls(l, mk)
+        var vl: int = gOIvC
+        var cr: int = oIvCls(r, mk)
+        var vr: int = gOIvC
+        if cl == 2 || cr == 2
+            return 2
+        end
+        if cl == 0 && cr == 0
+            return 0
+        end
+        if oOpIs(op, "+") == 1
+            if mk == 1
+                if cl == 0
+                    gOIvC = vr
+                else
+                    if cr == 0
+                        gOIvC = vl
+                    else
+                        gOIvC = oSrAddN(vl, vr)
+                    end
+                end
+            end
+            return 1
+        end
+        if oOpIs(op, "-") == 1
+            if mk == 1
+                if cl == 0
+                    gOIvC = oSrNegN(vr)
+                else
+                    if cr == 0
+                        gOIvC = vl
+                    else
+                        gOIvC = oSrSubN(vl, vr)
+                    end
+                end
+            end
+            return 1
+        end
+        if oOpIs(op, "*") == 1
+            if cl == 1 && cr == 1
+                return 2
+            end
+            if mk == 1
+                if cl == 1
+                    gOIvC = oSrMulN(vl, oClone(r))
+                else
+                    gOIvC = oSrMulN(oClone(l), vr)
+                end
+            end
+            return 1
+        end
+        return 2
+    end
+    return 2
+end
+
+# ---- сбор имён, на которые ссылается E (включая N_ADDROF) ----
+func oIvRefN(e: int)
+    if e == 0
+        return
+    end
+    var t: int = azTag(e)
+    if t == N_IDENT || t == N_ADDROF
+        var nm: int = azGet(e, 0)
+        var i: int = 0
+        while i < gIXNmN
+            if azStrEq(gIXNm[i], nm) == 1
+                return
+            end
+            i = i + 1
+        end
+        if gIXNmN < 128
+            gIXNm[gIXNmN] = nm
+            gIXNmN = gIXNmN + 1
+        end
+        return
+    end
+    if t == N_UNARY
+        oIvRefN(azGet(e, 1))
+        return
+    end
+    if t == N_BINARY
+        oIvRefN(azGet(e, 0))
+        oIvRefN(azGet(e, 1))
+        return
+    end
+    if t == N_MEMBER || t == N_DEREF
+        oIvRefN(azGet(e, 0))
+        return
+    end
+    if t == N_ARRAYACC
+        oIvRefN(azGet(e, 0))
+        oIvRefN(azGet(e, 1))
+        return
+    end
+    if t == N_CALL
+        oIvRefN(azGet(e, 1))
+        var as: int = azGet(e, 2)
+        var an: int = azGet(e, 3)
+        var k: int = 0
+        while k < an
+            oIvRefN(peek32(gSideBase + (as + k) * 4))
+            k = k + 1
+        end
+        return
+    end
+end
+
+func oIvNmIn(nm: int) -> int
+    var i: int = 0
+    while i < gIXNmN
+        if azStrEq(gIXNm[i], nm) == 1
+            return 1
+        end
+        i = i + 1
+    end
+    return 0
+end
+
+func oIvEscIn(nm: int) -> int
+    var i: int = 0
+    while i < gIXEscN
+        if azStrEq(gIXEsc[i], nm) == 1
+            return 1
+        end
+        i = i + 1
+    end
+    return 0
+end
+
+func oIvIsGlobal(nm: int) -> int
+    var i: int = 0
+    while i < gGlobalN
+        if azStrEq(gGlobalIds[i], nm) == 1
+            return 1
+        end
+        i = i + 1
+    end
+    return 0
+end
+
+# ---- обход выражений: сбор addrof-имён всей функции; switch/asm -> gIXNo ----
+func oIvEscE(e: int)
+    if e == 0
+        return
+    end
+    var t: int = azTag(e)
+    if t == N_ADDROF
+        var nm: int = azGet(e, 0)
+        var i: int = 0
+        while i < gIXEscN
+            if azStrEq(gIXEsc[i], nm) == 1
+                return
+            end
+            i = i + 1
+        end
+        if gIXEscN < 32
+            gIXEsc[gIXEscN] = nm
+            gIXEscN = gIXEscN + 1
+        end
+        return
+    end
+    if t == N_UNARY
+        oIvEscE(azGet(e, 1))
+        return
+    end
+    if t == N_BINARY
+        oIvEscE(azGet(e, 0))
+        oIvEscE(azGet(e, 1))
+        return
+    end
+    if t == N_MEMBER || t == N_DEREF
+        oIvEscE(azGet(e, 0))
+        return
+    end
+    if t == N_ARRAYACC
+        oIvEscE(azGet(e, 0))
+        oIvEscE(azGet(e, 1))
+        return
+    end
+    if t == N_CALL
+        oIvEscE(azGet(e, 1))
+        var as: int = azGet(e, 2)
+        var an: int = azGet(e, 3)
+        var k: int = 0
+        while k < an
+            oIvEscE(peek32(gSideBase + (as + k) * 4))
+            k = k + 1
+        end
+        return
+    end
+end
+
+func oIvEscB(s: int, n: int)
+    var i: int = 0
+    while i < n
+        oIvEscS(peek32(gSideBase + (s + i) * 4))
+        i = i + 1
+    end
+end
+
+func oIvEscS(sid: int)
+    if sid == 0
+        return
+    end
+    var t: int = azTag(sid)
+    if t == N_SWITCH || t == N_ASM
+        gIXNo = 1
+        return
+    end
+    if t == N_RETURN || t == N_EXPRSTMT
+        oIvEscE(azGet(sid, 0))
+        return
+    end
+    if t == N_ASSIGN
+        oIvEscE(azGet(sid, 3))
+        oIvEscE(azGet(sid, 4))
+        return
+    end
+    if t == N_PTRASSIGN
+        oIvEscE(azGet(sid, 0))
+        oIvEscE(azGet(sid, 1))
+        return
+    end
+    if t == N_VARDECL
+        oIvEscE(azGet(sid, 7))
+        return
+    end
+    if t == N_IF
+        oIvEscE(azGet(sid, 0))
+        oIvEscB(azGet(sid, 1), azGet(sid, 2))
+        oIvEscB(azGet(sid, 3), azGet(sid, 4))
+        return
+    end
+    if t == N_WHILE
+        oIvEscE(azGet(sid, 0))
+        oIvEscB(azGet(sid, 1), azGet(sid, 2))
+        return
+    end
+    if t == N_FOR
+        oIvEscE(azGet(sid, 1))
+        oIvEscE(azGet(sid, 2))
+        oIvEscE(azGet(sid, 3))
+        oIvEscB(azGet(sid, 4), azGet(sid, 5))
+        return
+    end
+    if t == N_LOOP
+        oIvEscB(azGet(sid, 0), azGet(sid, 1))
+        return
+    end
+end
+
+# ---- A1: поиск аффинных кандидатов в теле (без аллокаций, mk=0) ----
+func oIvScanE(sa: int)
+    var e: int = peek32(sa)
+    if e == 0
+        return
+    end
+    if oRefsName(e, gIXK) == 0
+        return
+    end
+    var t: int = azTag(e)
+    if t == N_IDENT || t == N_ADDROF
+        return
+    end
+    if oIvCls(e, 0) == 1
+        if gIXN < 64
+            gIXSlot[gIXN] = sa
+            gIXNode[gIXN] = e
+            gIXN = gIXN + 1
+            oIvRefN(e)
+        end
+        return
+    end
+    # не аффинно — спускаемся к детям (кандидаты никогда не вкладываются:
+    # аффинный узел заменяется целиком и в него не спускаемся)
+    if t == N_BINARY
+        oIvScanE(azFldAddr(e, 0))
+        oIvScanE(azFldAddr(e, 1))
+        return
+    end
+    if t == N_UNARY
+        oIvScanE(azFldAddr(e, 1))
+        return
+    end
+    if t == N_ARRAYACC
+        oIvScanE(azFldAddr(e, 0))
+        oIvScanE(azFldAddr(e, 1))
+        return
+    end
+    if t == N_MEMBER || t == N_DEREF
+        oIvScanE(azFldAddr(e, 0))
+        return
+    end
+    if t == N_CALL
+        oIvScanE(azFldAddr(e, 1))
+        var as: int = azGet(e, 2)
+        var an: int = azGet(e, 3)
+        var k: int = 0
+        while k < an
+            oIvScanE(gSideBase + (as + k) * 4)
+            k = k + 1
+        end
+        return
+    end
+end
+
+func oIvScanB(s: int, n: int)
+    var i: int = 0
+    while i < n
+        oIvScanS(peek32(gSideBase + (s + i) * 4))
+        i = i + 1
+    end
+end
+
+func oIvScanS(sid: int)
+    if sid == 0
+        return
+    end
+    var t: int = azTag(sid)
+    if t == N_RETURN || t == N_EXPRSTMT
+        oIvScanE(azFldAddr(sid, 0))
+        return
+    end
+    if t == N_ASSIGN
+        if oIvTempQ(azGet(sid, 0)) == 1
+            return
+        end
+        oIvScanE(azFldAddr(sid, 3))
+        oIvScanE(azFldAddr(sid, 4))
+        return
+    end
+    if t == N_PTRASSIGN
+        oIvScanE(azFldAddr(sid, 0))
+        oIvScanE(azFldAddr(sid, 1))
+        return
+    end
+    if t == N_VARDECL
+        if oIvTempQ(azGet(sid, 0)) == 1
+            return
+        end
+        oIvScanE(azFldAddr(sid, 7))
+        return
+    end
+    if t == N_IF
+        oIvScanE(azFldAddr(sid, 0))
+        oIvScanB(azGet(sid, 1), azGet(sid, 2))
+        oIvScanB(azGet(sid, 3), azGet(sid, 4))
+        return
+    end
+    if t == N_WHILE
+        oIvScanE(azFldAddr(sid, 0))
+        oIvScanB(azGet(sid, 1), azGet(sid, 2))
+        return
+    end
+    if t == N_FOR
+        oIvScanE(azFldAddr(sid, 1))
+        oIvScanE(azFldAddr(sid, 2))
+        oIvScanE(azFldAddr(sid, 3))
+        oIvScanB(azGet(sid, 4), azGet(sid, 5))
+        return
+    end
+    if t == N_LOOP
+        oIvScanB(azGet(sid, 0), azGet(sid, 1))
+        return
+    end
+    if t == N_SWITCH
+        gIXAbort = 1
+        return
+    end
+end
+
+# ---- проверка безопасности тела (lvl: 0 = наш цикл, 1+ = вложенные) ----
+func oIvSafeB(s: int, n: int, lvl: int) -> int
+    var i: int = 0
+    while i < n
+        if oIvSafeS(peek32(gSideBase + (s + i) * 4), lvl) == 0
+            return 0
+        end
+        i = i + 1
+    end
+    return 1
+end
+
+func oIvSafeS(sid: int, lvl: int) -> int
+    if sid == 0
+        return 1
+    end
+    var t: int = azTag(sid)
+    if t == N_RETURN || t == N_ASM || t == N_SWITCH
+        return 0
+    end
+    if t == N_BREAK || t == N_CONTINUE
+        if lvl == 0
+            return 0
+        end
+        return 1
+    end
+    if t == N_ASSIGN
+        var nm: int = azGet(sid, 0)
+        if azStrEq(nm, gIXK) == 1
+            if sid != gIXLid
+                return 0
+            end
+            return 1
+        end
+        if oIvNmIn(nm) == 1
+            return 0
+        end
+        return 1
+    end
+    if t == N_VARDECL
+        var nm2: int = azGet(sid, 0)
+        if azStrEq(nm2, gIXK) == 1
+            return 0
+        end
+        if oIvNmIn(nm2) == 1
+            return 0
+        end
+        return 1
+    end
+    if t == N_FOR
+        var fn2: int = azGet(sid, 0)
+        if azStrEq(fn2, gIXK) == 1
+            return 0
+        end
+        if oIvNmIn(fn2) == 1
+            return 0
+        end
+        return oIvSafeB(azGet(sid, 4), azGet(sid, 5), lvl + 1)
+    end
+    if t == N_IF
+        if oIvSafeB(azGet(sid, 1), azGet(sid, 2), lvl) == 0
+            return 0
+        end
+        return oIvSafeB(azGet(sid, 3), azGet(sid, 4), lvl)
+    end
+    if t == N_WHILE
+        return oIvSafeB(azGet(sid, 1), azGet(sid, 2), lvl + 1)
+    end
+    if t == N_LOOP
+        return oIvSafeB(azGet(sid, 0), azGet(sid, 1), lvl + 1)
+    end
+    return 1
+end
+
+# ---- попытка трансформации одного while; вернёт число temp (>0 = успех) ----
+func oIvTryWhile(sid: int) -> int
+    var s: int = azGet(sid, 1)
+    var n: int = azGet(sid, 2)
+    if n <= 0
+        return 0
+    end
+    var lid: int = peek32(gSideBase + (s + n - 1) * 4)
+    if lid == 0 || azTag(lid) != N_ASSIGN
+        return 0
+    end
+    if azGet(lid, 1) != 0 || azGet(lid, 2) != 0 || azGet(lid, 3) != 0
+        return 0
+    end
+    var val: int = azGet(lid, 4)
+    if azTag(val) != N_BINARY || oOpIs(azGet(val, 2), "+") != 1
+        return 0
+    end
+    var l0: int = azGet(val, 0)
+    var r0: int = azGet(val, 1)
+    var kname: int = azGet(lid, 0)
+    var shape: int = 0
+    if azTag(l0) == N_IDENT && azStrEq(azGet(l0, 0), kname) == 1
+        if azTag(r0) == N_NUMBER && oNumVal(r0) == 1
+            shape = 1
+        end
+    end
+    if azTag(r0) == N_IDENT && azStrEq(azGet(r0, 0), kname) == 1
+        if azTag(l0) == N_NUMBER && oNumVal(l0) == 1
+            shape = 1
+        end
+    end
+    if shape == 0
+        return 0
+    end
+
+    gIXK = kname
+    gIXLid = lid
+    gIXN = 0
+    gIXNmN = 0
+    gIXAbort = 0
+
+    # A1: аффинные кандидаты (без аллокаций) + их имена
+    var i: int = 0
+    while i < n - 1
+        oIvScanS(peek32(gSideBase + (s + i) * 4))
+        i = i + 1
+    end
+    if gIXAbort == 1 || gIXN == 0
+        return 0
+    end
+
+    # имена E: не взяты через & в функции и не глобалы
+    i = 0
+    while i < gIXNmN
+        if oIvEscIn(gIXNm[i]) == 1
+            return 0
+        end
+        if oIvIsGlobal(gIXNm[i]) == 1
+            return 0
+        end
+        i = i + 1
+    end
+
+    # тело безопасно (ранние выходы/чужие записи/канонический инкремент)
+    if oIvSafeB(s, n, 0) == 0
+        return 0
+    end
+
+    # типы (до мутаций)
+    i = 0
+    while i < gIXN
+        if inferExprType(gIXNode[i]) == 3
+            return 0
+        end
+        i = i + 1
+    end
+
+    # A2: коэффициенты — первые аллокации узлов (после всех проверок)
+    i = 0
+    while i < gIXN
+        if oIvCls(gIXNode[i], 1) != 1
+            return 0
+        end
+        gIXCoef[i] = gOIvC
+        i = i + 1
+    end
+
+    # мутации: temp-имена, замена E на ident, VARDECL(init=E), инкременты
+    i = 0
+    while i < gIXN
+        var tn: int = oIvNewName()
+        poke32(gIXSlot[i], oIvIdent(tn))
+        var vd: int = azNew(N_VARDECL, 0)
+        azSet(vd, 0, tn)
+        azSet(vd, 1, inferExprType(gIXNode[i]))
+        azSet(vd, 7, gIXNode[i])
+        gIXVd[i] = vd
+        var inc: int = azNew(N_ASSIGN, 0)
+        azSet(inc, 0, tn)
+        azSet(inc, 3, 0)
+        azSet(inc, 4, oMakeBinary(azStrLit("+"), oIvIdent(tn), gIXCoef[i]))
+        gIXInc[i] = inc
+        i = i + 1
+    end
+
+    # перестройка тела: исходные stmt (включая k = k + 1) + инкременты в конец
+    azListBegin()
+    i = 0
+    while i < n
+        azListPush(peek32(gSideBase + (s + i) * 4))
+        i = i + 1
+    end
+    i = 0
+    while i < gIXN
+        azListPush(gIXInc[i])
+        i = i + 1
+    end
+    azListEnd()
+    poke32(azFldAddr(sid, 1), gLStart)
+    poke32(azFldAddr(sid, 2), gLLen)
+    gOSr = gOSr + gIXN
+    return gIXN
+end
+
+# ---- обход блоков: вложенные циклы -> попытка трансформации -> вставка ----
+func oIxBlock(sa: int, la: int)
+    var s0: int = peek32(sa)
+    var n0: int = peek32(la)
+    var i: int = 0
+    while i < n0
+        var sid: int = peek32(gSideBase + (s0 + i) * 4)
+        if sid != 0
+            var t: int = azTag(sid)
+            if t == N_WHILE
+                oIxBlock(azFldAddr(sid, 1), azFldAddr(sid, 2))
+                var got: int = oIvTryWhile(sid)
+                if got > 0
+                    # вставить VARDECL-ы temp'ов перед этим while в ТЕКУЩЕМ окне
+                    azListBegin()
+                    var j: int = 0
+                    while j < i
+                        azListPush(peek32(gSideBase + (s0 + j) * 4))
+                        j = j + 1
+                    end
+                    j = 0
+                    while j < got
+                        azListPush(gIXVd[j])
+                        j = j + 1
+                    end
+                    azListPush(sid)
+                    j = i + 1
+                    while j < n0
+                        azListPush(peek32(gSideBase + (s0 + j) * 4))
+                        j = j + 1
+                    end
+                    azListEnd()
+                    poke32(sa, gLStart)
+                    poke32(la, gLLen)
+                    s0 = peek32(sa)
+                    n0 = peek32(la)
+                    i = i + got + 1
+                else
+                    i = i + 1
+                end
+            else
+                if t == N_IF
+                    oIxBlock(azFldAddr(sid, 1), azFldAddr(sid, 2))
+                    oIxBlock(azFldAddr(sid, 3), azFldAddr(sid, 4))
+                end
+                if t == N_FOR
+                    oIxBlock(azFldAddr(sid, 4), azFldAddr(sid, 5))
+                end
+                if t == N_LOOP
+                    oIxBlock(azFldAddr(sid, 0), azFldAddr(sid, 1))
+                end
+                i = i + 1
+            end
+        else
+            i = i + 1
+        end
+    end
+end
+
+func oIxRun()
+    gIXCnt = 0
+    var i: int = 0
+    while i < gFuncN
+        var fn: int = gFuncIds[i]
+        if azGet(fn, 11) == 0
+            gIXEscN = 0
+            gIXNo = 0
+            oIvEscB(azGet(fn, 9), azGet(fn, 10))
+            if gIXNo == 0
+                oIxBlock(azNodeAddr(fn) + 44, azNodeAddr(fn) + 48)
+            end
+        end
+        i = i + 1
+    end
+end
+
 func oOptRun(level: int, allowPow2: int, isLib: int, koDriver: int, arch: int) -> int
     oTabReset()
     gOAllowPow2 = allowPow2
@@ -5805,6 +6638,10 @@ func oOptRun(level: int, allowPow2: int, isLib: int, koDriver: int, arch: int) -
     end
     if oAxisHas(2, 3) == 1
         oShiftCompose()
+    end
+    # T1: индексная силовая-редукция аффинных индексов в while-циклах
+    if oAxisHas(3, 3) == 1
+        oIxRun()
     end
     oDce(koDriver)
     if gORm + gOSr + gOProp + gORf + gORg > 0
