@@ -1056,6 +1056,81 @@ void Codegen::emitJmp(int label) {
     emit32(0);
 }
 
+// Зеркало selfhost/cg_emit.z: immediate-формы для div/shift-фикса скорости.
+void Codegen::emitJccRaw(int op, int label) {
+    emit8(0x0F); emit8((uint8_t)op);
+    jmpFixups.push_back({code.size(), label});
+    emit32(0);
+}
+void Codegen::emitSarImm(int r, int imm) {          // [48] C1 /7 ib
+    if (wordSize != 32) emit8(0x48);
+    emit8(0xC1); emit8((uint8_t)(0xF8 | (r & 7))); emit8((uint8_t)imm);
+}
+void Codegen::emitShlImm(int r, int imm) {          // [48] C1 /4 ib
+    if (wordSize != 32) emit8(0x48);
+    emit8(0xC1); emit8((uint8_t)(0xE0 | (r & 7))); emit8((uint8_t)imm);
+}
+void Codegen::emitShrImm(int r, int imm) {          // [48] C1 /5 ib
+    if (wordSize != 32) emit8(0x48);
+    emit8(0xC1); emit8((uint8_t)(0xE8 | (r & 7))); emit8((uint8_t)imm);
+}
+void Codegen::emitAndImm(int r, int32_t imm) {      // [48] 81 /4 id
+    if (wordSize != 32) emit8(0x48);
+    emit8(0x81); emit8((uint8_t)(0xE0 | (r & 7)));
+    emit8((uint8_t)(imm & 255)); emit8((uint8_t)((imm >> 8) & 255));
+    emit8((uint8_t)((imm >> 16) & 255)); emit8((uint8_t)((imm >> 24) & 255));
+}
+void Codegen::emitSubD(int r, int32_t d) {          // [48] 83 /5 ib | [48] 81 /5 id
+    if (d <= 127 && d >= -128) {
+        if (wordSize != 32) emit8(0x48);
+        emit8(0x83); emit8((uint8_t)(0xE8 | (r & 7))); emit8((uint8_t)d);
+    } else {
+        if (wordSize != 32) emit8(0x48);
+        emit8(0x81); emit8((uint8_t)(0xE8 | (r & 7)));
+        emit8((uint8_t)(d & 255)); emit8((uint8_t)((d >> 8) & 255));
+        emit8((uint8_t)((d >> 16) & 255)); emit8((uint8_t)((d >> 24) & 255));
+    }
+}
+void Codegen::emitAddImmW(int r, int v) {           // [48] 83 /0 ib
+    if (wordSize != 32) emit8(0x48);
+    emit8(0x83); emit8((uint8_t)(0xC0 | (r & 7))); emit8((uint8_t)v);
+}
+void Codegen::emitNegR(int r) {                     // [48] F7 /3
+    if (wordSize != 32) emit8(0x48);
+    emit8(0xF7); emit8((uint8_t)(0xD8 | (r & 7)));
+}
+void Codegen::emitTestSelfW(int r) {                // [48] 85 /r (self)
+    if (wordSize != 32) emit8(0x48);
+    emit8(0x85); emit8((uint8_t)(0xC0 | ((r & 7) << 3) | (r & 7)));
+}
+void Codegen::emitMovRImmW(int r, int64_t v) {      // mov r, imm64/imm32
+    if (wordSize != 32) emit8(0x48);
+    emit8((uint8_t)(0xB8 | (r & 7)));
+    if (wordSize != 32) {
+        for (int i = 0; i < 8; i++) emit8((uint8_t)((v >> (i * 8)) & 255));
+    } else {
+        for (int i = 0; i < 4; i++) emit8((uint8_t)((v >> (i * 8)) & 255));
+    }
+}
+
+// log2(|value|) для NumberExpr, если |value| — степень двойки (0..63), иначе -1.
+// Зеркало selfhost/cg_expr.z cgPow2LogQ (INT64_MIN -> -1 как в .z-ветке v<=0).
+static int pow2LogQ(Expr* e) {
+    auto* n = dynamic_cast<NumberExpr*>(e);
+    if (!n) return -1;
+    int64_t v = n->value;
+    if (v == INT64_MIN) return -1;
+    if (v < 0) v = -v;
+    if (v <= 0) return -1;
+    if (v & (v - 1)) return -1;
+    int sh = 0;
+    while ((INT64_C(1) << sh) != v) {
+        sh++;
+        if (sh > 63) return -1;
+    }
+    return sh;
+}
+
 void Codegen::emitJcc(const std::string& cond, int label) {
     uint8_t jccOp;
     if (cond == "==") jccOp = 0x84;
@@ -2412,6 +2487,36 @@ int Codegen::emitBinaryExpr(BinaryExpr* bin, bool isFloat) {
                 return popReg;
             } else if (bin->op == "/") {
                 // idiv rax by rcx: rax = left, rcx = right, rdx = 0
+                if (wordSize != 32 && dynamic_cast<NumberExpr*>(bin->right.get())) {
+                    int kq = pow2LogQ(bin->right.get());
+                    if (kq >= 0 && kq <= 63) {
+                        int scA = rightReg;
+                        if (scA == 0) scA = findFreeRegOtherThan(regsUsed, 0);
+                        if (scA >= 0 && scA != popReg) {
+                            // знаковое / 2^k: sar + поправка trunc0 (зеркало .z divA)
+                            int lq = newLabel();
+                            bool negA = false;
+                            int64_t dv = dynamic_cast<NumberExpr*>(bin->right.get())->value;
+                            if (dv < 0) negA = true;
+                            emitMovReg(0, popReg);
+                            emitMovReg(scA, 0);
+                            emitSarImm(0, kq);
+                            emitTestSelfW(scA);
+                            emitJccRaw(0x89, lq);          // orig >= 0 -> ok
+                            if (kq <= 31) emitAndImm(scA, (int32_t)((INT64_C(1) << kq) - 1));
+                            else { emitShlImm(scA, 64 - kq); emitShrImm(scA, 64 - kq); }
+                            emitJccRaw(0x84, lq);          // кратно -> ok
+                            emitAddImmW(0, 1);             // floor -> trunc
+                            emitLabel(lq);
+                            if (negA) emitNegR(0);
+                            freeReg(scA);
+                            if (rightReg != 0 && scA != rightReg) freeReg(rightReg);
+                            if (popReg != 0) freeReg(popReg);
+                            regsUsed |= 1;
+                            return 0;
+                        }
+                    }
+                }
                 bool saveRdx = (regsUsed & 4) != 0 && rightReg != 2 && popReg != 2;
                 if (saveRdx) emit8(0x52);  // push rdx (save outer value)
                 if (rightReg == 0 && popReg == 1) {
@@ -2430,6 +2535,39 @@ int Codegen::emitBinaryExpr(BinaryExpr* bin, bool isFloat) {
                 return 0;
             } else if (bin->op == "%" || bin->op == "//") {
                 // idiv rax by rcx: rax = left, rcx = right, rdx = remainder
+                if (wordSize != 32 && dynamic_cast<NumberExpr*>(bin->right.get())) {
+                    int km = pow2LogQ(bin->right.get());
+                    if (km >= 0 && km <= 63) {
+                        int scM = rightReg;
+                        if (scM == 0) scM = findFreeRegOtherThan(regsUsed, 0);
+                        if (scM >= 0 && scM != popReg) {
+                            // знаковый остаток trunc0: (x & mask) со знаковой поправкой (зеркало .z modA)
+                            int lm = newLabel();
+                            emitMovReg(0, popReg);
+                            emitMovReg(scM, 0);
+                            if (km <= 31) emitAndImm(0, (int32_t)((INT64_C(1) << km) - 1));
+                            else { emitShlImm(0, 64 - km); emitShrImm(0, 64 - km); }
+                            emitJccRaw(0x84, lm);          // t == 0 -> 0
+                            emitTestSelfW(scM);
+                            emitJccRaw(0x89, lm);          // orig >= 0 -> t
+                            int64_t dvM = dynamic_cast<NumberExpr*>(bin->right.get())->value;
+                            if (dvM < 0) dvM = -dvM;
+                            if (dvM <= 1073741824) emitSubD(0, (int32_t)dvM);
+                            else {
+                                emitMovRImmW(scM, dvM);
+                                if (wordSize != 32) emit8(0x48);
+                                emit8(0x29);
+                                emit8((uint8_t)(0xC0 | (0 << 3) | (scM & 7)));
+                            }
+                            emitLabel(lm);
+                            freeReg(scM);
+                            if (rightReg != 0 && scM != rightReg) freeReg(rightReg);
+                            if (popReg != 0) freeReg(popReg);
+                            regsUsed |= 1;
+                            return 0;
+                        }
+                    }
+                }
                 bool saveRdx = (regsUsed & 4) != 0 && rightReg != 2 && popReg != 2;
                 if (saveRdx) emit8(0x52);  // push rdx (save outer value)
                 if (rightReg == 0 && popReg == 1) {
@@ -2460,6 +2598,17 @@ int Codegen::emitBinaryExpr(BinaryExpr* bin, bool isFloat) {
                 return popReg;
             } else if (bin->op == "<<" || bin->op == ">>") {
                 // value in popReg, count in rightReg; count must be in CL.
+                if (auto* nrS = dynamic_cast<NumberExpr*>(bin->right.get())) {
+                    // литерал-счётчик -> immediate-форма (без push/pop CL) (зеркало .z shiftA)
+                    int shvA = (int)(nrS->value & 63);
+                    if (popReg != 0) emitMovReg(0, popReg);
+                    if (bin->op == "<<") emitShlImm(0, shvA);
+                    else emitShrImm(0, shvA);
+                    if (rightReg != 0) freeReg(rightReg);
+                    if (popReg != 0) freeReg(popReg);
+                    regsUsed |= 1;
+                    return 0;
+                }
                 // In this path all GPRs are busy, so rcx may hold a live
                 // value that must survive the shift.
                 bool valueInRcx = (popReg == 1 && rightReg != 1);
@@ -2540,6 +2689,45 @@ int Codegen::emitBinaryExpr(BinaryExpr* bin, bool isFloat) {
             return rightReg;
         } else if (bin->op == "/") {
             // idiv needs divisor in rcx; cqo clobbers rdx. Live outer values in
+            if (wordSize != 32 && dynamic_cast<NumberExpr*>(bin->right.get())) {
+                int kqB = pow2LogQ(bin->right.get());
+                if (kqB >= 0 && kqB <= 63) {
+                    int scB = rightReg;
+                    if (scB == 0) scB = findFreeRegOtherThan(regsUsed, 0);
+                    if (scB >= 0 && scB != tempReg) {
+                        // знаковое / 2^k: sar + поправка trunc0 (зеркало .z divB)
+                        int lqB = newLabel();
+                        bool negB = false;
+                        int64_t dvB = dynamic_cast<NumberExpr*>(bin->right.get())->value;
+                        if (dvB < 0) negB = true;
+                        bool saveRaxQ = ((regsUsed & 1) != 0) && tempReg != 0 && rightReg != 0;
+                        if (saveRaxQ) emit8(0x50);
+                        emitMovReg(0, tempReg);
+                        emitMovReg(scB, 0);
+                        emitSarImm(0, kqB);
+                        emitTestSelfW(scB);
+                        emitJccRaw(0x89, lqB);
+                        if (kqB <= 31) emitAndImm(scB, (int32_t)((INT64_C(1) << kqB) - 1));
+                        else { emitShlImm(scB, 64 - kqB); emitShrImm(scB, 64 - kqB); }
+                        emitJccRaw(0x84, lqB);
+                        emitAddImmW(0, 1);
+                        emitLabel(lqB);
+                        if (negB) emitNegR(0);
+                        freeReg(scB);
+                        if (rightReg != 0 && scB != rightReg) freeReg(rightReg);
+                        freeReg(tempReg);
+                        if (saveRaxQ) {
+                            int dstQ = findFreeRegOtherThan(regsUsed, 0);
+                            emitMovReg(dstQ, 0);
+                            emit8(0x58);
+                            regsUsed |= (1 << dstQ);
+                            return dstQ;
+                        }
+                        regsUsed |= 1;
+                        return 0;
+                    }
+                }
+            }
             // rax/rcx/rdx are pushed before the sequence and restored after it.
             bool saveRax = (regsUsed & 1) != 0 && tempReg != 0 && rightReg != 0;
             bool saveRcx = (regsUsed & 2) != 0 && rightReg != 1;
@@ -2568,6 +2756,48 @@ int Codegen::emitBinaryExpr(BinaryExpr* bin, bool isFloat) {
             regsUsed |= 1;  // RAX holds the division result
             return 0;
         } else if (bin->op == "%" || bin->op == "//") {
+            if (wordSize != 32 && dynamic_cast<NumberExpr*>(bin->right.get())) {
+                int kmB = pow2LogQ(bin->right.get());
+                if (kmB >= 0 && kmB <= 63) {
+                    int scMB = rightReg;
+                    if (scMB == 0) scMB = findFreeRegOtherThan(regsUsed, 0);
+                    if (scMB >= 0 && scMB != tempReg) {
+                        // знаковый остаток trunc0 (зеркало .z modB)
+                        int lmB = newLabel();
+                        bool saveRaxM = ((regsUsed & 1) != 0) && tempReg != 0 && rightReg != 0;
+                        if (saveRaxM) emit8(0x50);
+                        emitMovReg(0, tempReg);
+                        emitMovReg(scMB, 0);
+                        if (kmB <= 31) emitAndImm(0, (int32_t)((INT64_C(1) << kmB) - 1));
+                        else { emitShlImm(0, 64 - kmB); emitShrImm(0, 64 - kmB); }
+                        emitJccRaw(0x84, lmB);
+                        emitTestSelfW(scMB);
+                        emitJccRaw(0x89, lmB);
+                        int64_t dvMB = dynamic_cast<NumberExpr*>(bin->right.get())->value;
+                        if (dvMB < 0) dvMB = -dvMB;
+                        if (dvMB <= 1073741824) emitSubD(0, (int32_t)dvMB);
+                        else {
+                            emitMovRImmW(scMB, dvMB);
+                            if (wordSize != 32) emit8(0x48);
+                            emit8(0x29);
+                            emit8((uint8_t)(0xC0 | (0 << 3) | (scMB & 7)));
+                        }
+                        emitLabel(lmB);
+                        freeReg(scMB);
+                        if (rightReg != 0 && scMB != rightReg) freeReg(rightReg);
+                        freeReg(tempReg);
+                        if (saveRaxM) {
+                            int dstM = findFreeRegOtherThan(regsUsed, 0);
+                            emitMovReg(dstM, 0);
+                            emit8(0x58);
+                            regsUsed |= (1 << dstM);
+                            return dstM;
+                        }
+                        regsUsed |= 1;
+                        return 0;
+                    }
+                }
+            }
             bool saveRax = (regsUsed & 1) != 0 && tempReg != 0 && rightReg != 0;
             bool saveRcx = (regsUsed & 2) != 0 && rightReg != 1;
             bool saveRdx = (regsUsed & 4) != 0 && rightReg != 2 && tempReg != 2;
@@ -2607,6 +2837,14 @@ int Codegen::emitBinaryExpr(BinaryExpr* bin, bool isFloat) {
             return tempReg;
         } else if (bin->op == "<<" || bin->op == ">>") {
             // value in tempReg, count in rightReg; count must be in CL.
+            if (auto* nrS2 = dynamic_cast<NumberExpr*>(bin->right.get())) {
+                // литерал-счётчик -> immediate-форма (зеркало .z shiftB)
+                int shvB = (int)(nrS2->value & 63);
+                if (bin->op == "<<") emitShlImm(tempReg, shvB);
+                else emitShrImm(tempReg, shvB);
+                if (rightReg != 0) freeReg(rightReg);
+                return tempReg;
+            }
             bool saveRcx = (regsUsed & 2) != 0 && rightReg != 1;
             if (tempReg == 1 && rightReg != 1) {
                 // value occupies rcx; move it out before the count is loaded into CL

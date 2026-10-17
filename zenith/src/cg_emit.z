@@ -3257,3 +3257,116 @@ func emitImulRR(dst: int, src: int)
     emit8(0xAF)
     emit8(0xC0 | ((dst & 7) << 3) | (src & 7))
 end
+
+# =====================================================================
+# Immediate-формы для фиксов кодогена (сдвиги литералом, / и % на 2^k
+# вместо idiv). Учёт cgWordSize — как у остальных эмиттеров.
+# =====================================================================
+
+# sar r, imm8 : [48] C1 /7 ib
+func emitSarImm(r: int, imm: int)
+    if cgWordSize != 32
+        emit8(0x48)
+    end
+    emit8(0xC1)
+    emit8(0xF8 | (r & 7))
+    emit8(imm)
+end
+
+# shl r, imm8 : [48] C1 /4 ib
+func emitShlImm(r: int, imm: int)
+    if cgWordSize != 32
+        emit8(0x48)
+    end
+    emit8(0xC1)
+    emit8(0xE0 | (r & 7))
+    emit8(imm)
+end
+
+# shr r, imm8 : [48] C1 /5 ib (логический — для shift-трюка маски)
+func emitShrImm(r: int, imm: int)
+    if cgWordSize != 32
+        emit8(0x48)
+    end
+    emit8(0xC1)
+    emit8(0xE8 | (r & 7))
+    emit8(imm)
+end
+
+# and r, imm32 : [48] 81 /4 id
+func emitAndImm(r: int, imm: int)
+    if cgWordSize != 32
+        emit8(0x48)
+    end
+    emit8(0x81)
+    emit8(0xE0 | (r & 7))
+    emit8(imm & 255)
+    emit8((imm >> 8) & 255)
+    emit8((imm >> 16) & 255)
+    emit8((imm >> 24) & 255)
+end
+
+# sub r, d : [48] 83 /5 ib при |d|<=127, иначе [48] 81 /5 id
+func emitSubD(r: int, d: int)
+    if d <= 127 && d >= -128
+        if cgWordSize != 32
+            emit8(0x48)
+        end
+        emit8(0x83)
+        emit8(0xE8 | (r & 7))
+        emit8(d)
+    else
+        if cgWordSize != 32
+            emit8(0x48)
+        end
+        emit8(0x81)
+        emit8(0xE8 | (r & 7))
+        emit8(d & 255)
+        emit8((d >> 8) & 255)
+        emit8((d >> 16) & 255)
+        emit8((d >> 24) & 255)
+    end
+end
+
+# add r, imm8 : [48] 83 /0 ib
+func emitAddImmW(r: int, v: int)
+    if cgWordSize != 32
+        emit8(0x48)
+    end
+    emit8(0x83)
+    emit8(0xC0 | (r & 7))
+    emit8(v)
+end
+
+# neg r : [48] F7 /3 (для делителей -2^k)
+func emitNegR(r: int)
+    if cgWordSize != 32
+        emit8(0x48)
+    end
+    emit8(0xF7)
+    emit8(0xD8 | (r & 7))
+end
+
+# test r, r : [48] 85 /r (self)
+func emitTestSelfW(r: int)
+    if cgWordSize != 32
+        emit8(0x48)
+    end
+    emit8(0x85)
+    emit8(0xC0 | ((r & 7) << 3) | (r & 7))
+end
+
+# mov r, imm64/imm32 (материализация 2^k для k>31): 32b -> B8+r id; 64b -> [48] B8+r iq
+func emitMovRImmW(r: int, v64: int)
+    if cgWordSize != 32
+        emit8(0x48)
+    end
+    emit8(0xB8 | (r & 7))
+    var i: int = 0
+    while i < 8
+        if cgWordSize != 32 || i < 4
+            emit8((v64 >> (i * 8)) & 255)
+        end
+        i = i + 1
+    end
+end

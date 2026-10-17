@@ -1,6 +1,6 @@
 /* Точная транслитерация tools/_speedbench.z на C (см. _bench.c по семантике:
  * Zenith int = int64_t, peek32/poke32 = int32_t, wrap через uint64_t,
- * >>,/,% знаковые как в x86-коде Zenith).
+ * >> = ЛОГИЧЕСКИЙ (как в языке Zenith: 06_операторы.txt), /,% = знаковые idiv).
  * Чекcумма ДОЛЖНА совпадать с selfhost (1631065533).
  */
 #include <stdio.h>
@@ -39,7 +39,7 @@ static zint mix(zint a, zint b)
         x = (zint)((uint64_t)x ^ (uint64_t)MSHL(x, 17));
         s = MADD(s, (x & 255) + (x / 7) + (x % 11) + (x * 3) +
                     (x / 8) + (x % 16) + (x * 5));
-        s = MADD(s, (x >> 3) + MSHL(x, 2));
+        s = MADD(s, ((uint64_t)x >> 3) + MSHL(x, 2));
         s = MSUB(s, x / 13);
         i = i + 1;
     }

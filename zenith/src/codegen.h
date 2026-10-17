@@ -202,6 +202,17 @@ void emitXor(int dst, int src);
     void emitLabel(int label);
     void emitJmp(int label);
     void emitJcc(const std::string& cond, int label);
+    // --- immediate-формы (зеркало src/cg_emit.z: div/shift-фикс скорости) ---
+    void emitJccRaw(int op, int label);
+    void emitSarImm(int r, int imm);
+    void emitShlImm(int r, int imm);
+    void emitShrImm(int r, int imm);
+    void emitAndImm(int r, int32_t imm);
+    void emitSubD(int r, int32_t d);
+    void emitAddImmW(int r, int v);
+    void emitNegR(int r);
+    void emitTestSelfW(int r);
+    void emitMovRImmW(int r, int64_t v);
 
     std::vector<int> breakLabelStack;
     std::vector<int> continueLabelStack;

@@ -1476,6 +1476,34 @@ func cgEmitBinaryExpr(bin: int, isFloat: int) -> int
 end
 
 # integer half of emitBinaryExpr (codegen.cpp:2300)
+# log2(|N_NUMBER|) при |v| степени двойки (0..63), иначе -1.
+# Для v==1 -> 0 (делитель 1 = 2^0). Отрицательные делители -2^k тоже
+# распознаются (знак обрабатывается вызывающим: quotient -> neg, % ->
+# C99-знак делимого == знак для |v|).
+func cgPow2LogQ(e: int) -> int
+    if azTag(e) != N_NUMBER
+        return -1
+    end
+    var v: int = cgNumVal(e)
+    if v < 0
+        v = 0 - v
+    end
+    if v <= 0
+        return -1
+    end
+    if (v & (v - 1)) != 0
+        return -1
+    end
+    var sh: int = 0
+    while (1 << sh) != v
+        sh = sh + 1
+        if sh > 63
+            return -1
+        end
+    end
+    return sh
+end
+
 func cgEmitBinaryInt(op: int, left: int, right: int) -> int
     # Typed pointer arithmetic: `p + k` / `p - k` steps k pointee elements.
     # Only the left operand is checked, so `p - q` stays a raw difference.
@@ -1588,6 +1616,49 @@ func cgEmitBinaryInt(op: int, left: int, right: int) -> int
             freeReg(r2)
             return popReg
         else if cgStrIs(op, "/") == 1
+            if cgWordSize != 32 && azTag(right) == N_NUMBER
+                var kq: int = cgPow2LogQ(right)
+                if kq >= 0 && kq <= 63
+                    var scA: int = r2
+                    if scA == 0
+                        scA = findFreeRegOtherThan(cgRegsUsed, 0)
+                    end
+                    if scA >= 0 && scA != popReg
+                        var lq: int = newLabel()
+                        var negA: int = 0
+                        var dv: int = cgNumVal(right)
+                        if dv < 0
+                            negA = 1
+                        end
+                        emitMovReg(0, popReg)
+                        emitMovReg(scA, 0)
+                        emitSarImm(0, kq)
+                        emitTestSelfW(scA)
+                        emitJccRaw(0x89, lq)
+                        if kq <= 31
+                            emitAndImm(scA, (1 << kq) - 1)
+                        else
+                            emitShlImm(scA, 64 - kq)
+                            emitShrImm(scA, 64 - kq)
+                        end
+                        emitJccRaw(0x84, lq)
+                        emitAddImmW(0, 1)
+                        emitLabel(lq)
+                        if negA == 1
+                            emitNegR(0)
+                        end
+                        freeReg(scA)
+                        if r2 != 0 && scA != r2
+                            freeReg(r2)
+                        end
+                        if popReg != 0
+                            freeReg(popReg)
+                        end
+                        cgRegsUsed = cgRegsUsed | 1
+                        return 0
+                    end
+                end
+            end
             var saveRdx2: int = 0
             if (cgRegsUsed & 4) != 0 && r2 != 2 && popReg != 2
                 saveRdx2 = 1
@@ -1625,6 +1696,53 @@ func cgEmitBinaryInt(op: int, left: int, right: int) -> int
             cgRegsUsed = cgRegsUsed | 1
             return 0
         else if cgStrIs(op, "%") == 1 || cgStrIs(op, "//") == 1
+            if cgWordSize != 32 && azTag(right) == N_NUMBER
+                var km: int = cgPow2LogQ(right)
+                if km >= 0 && km <= 63
+                    var scM: int = r2
+                    if scM == 0
+                        scM = findFreeRegOtherThan(cgRegsUsed, 0)
+                    end
+                    if scM >= 0 && scM != popReg
+                        var lm: int = newLabel()
+                        emitMovReg(0, popReg)
+                        emitMovReg(scM, 0)
+                        if km <= 31
+                            emitAndImm(0, (1 << km) - 1)
+                        else
+                            emitShlImm(0, 64 - km)
+                            emitShrImm(0, 64 - km)
+                        end
+                        emitJccRaw(0x84, lm)
+                        emitTestSelfW(scM)
+                        emitJccRaw(0x89, lm)
+                        var dvM: int = cgNumVal(right)
+                        if dvM < 0
+                            dvM = 0 - dvM
+                        end
+                        if dvM <= 1073741824
+                            emitSubD(0, dvM)
+                        else
+                            emitMovRImmW(scM, dvM)
+                            if cgWordSize != 32
+                                emit8(0x48)
+                            end
+                            emit8(0x29)
+                            emit8(0xC0 | (0 << 3) | (scM & 7))
+                        end
+                        emitLabel(lm)
+                        freeReg(scM)
+                        if r2 != 0 && scM != r2
+                            freeReg(r2)
+                        end
+                        if popReg != 0
+                            freeReg(popReg)
+                        end
+                        cgRegsUsed = cgRegsUsed | 1
+                        return 0
+                    end
+                end
+            end
             var saveRdx3: int = 0
             if (cgRegsUsed & 4) != 0 && r2 != 2 && popReg != 2
                 saveRdx3 = 1
@@ -1681,6 +1799,25 @@ func cgEmitBinaryInt(op: int, left: int, right: int) -> int
             freeReg(r2)
             return popReg
         else if cgStrIs(op, "<<") == 1 || cgStrIs(op, ">>") == 1
+            if azTag(right) == N_NUMBER
+                var shvA: int = cgNumVal(right) & 63
+                if popReg != 0
+                    emitMovReg(0, popReg)
+                end
+                if cgStrIs(op, "<<") == 1
+                    emitShlImm(0, shvA)
+                else
+                    emitShrImm(0, shvA)
+                end
+                if r2 != 0
+                    freeReg(r2)
+                end
+                if popReg != 0
+                    freeReg(popReg)
+                end
+                cgRegsUsed = cgRegsUsed | 1
+                return 0
+            end
             var popReg2: int = popReg
             var valueInRcx: int = 0
             if popReg2 == 1 && r2 != 1
@@ -1777,6 +1914,61 @@ func cgEmitBinaryInt(op: int, left: int, right: int) -> int
         freeReg(tempReg)
         return rightReg
     else if cgStrIs(op, "/") == 1
+        if cgWordSize != 32 && azTag(right) == N_NUMBER
+            var kqB: int = cgPow2LogQ(right)
+            if kqB >= 0 && kqB <= 63
+                var scB: int = rightReg
+                if scB == 0
+                    scB = findFreeRegOtherThan(cgRegsUsed, 0)
+                end
+                if scB >= 0 && scB != tempReg
+                    var lqB: int = newLabel()
+                    var negB: int = 0
+                    var dvB: int = cgNumVal(right)
+                    if dvB < 0
+                        negB = 1
+                    end
+                    var saveRaxQ: int = 0
+                    if (cgRegsUsed & 1) != 0 && tempReg != 0 && rightReg != 0
+                        saveRaxQ = 1
+                    end
+                    if saveRaxQ == 1
+                        emit8(0x50)
+                    end
+                    emitMovReg(0, tempReg)
+                    emitMovReg(scB, 0)
+                    emitSarImm(0, kqB)
+                    emitTestSelfW(scB)
+                    emitJccRaw(0x89, lqB)
+                    if kqB <= 31
+                        emitAndImm(scB, (1 << kqB) - 1)
+                    else
+                        emitShlImm(scB, 64 - kqB)
+                        emitShrImm(scB, 64 - kqB)
+                    end
+                    emitJccRaw(0x84, lqB)
+                    emitAddImmW(0, 1)
+                    emitLabel(lqB)
+                    if negB == 1
+                        emitNegR(0)
+                    end
+                    freeReg(scB)
+                    if rightReg != 0 && scB != rightReg
+                        freeReg(rightReg)
+                    end
+                    freeReg(tempReg)
+                    if saveRaxQ == 1
+                        var dstQ: int = findFreeRegOtherThan(cgRegsUsed, 0)
+                        emitMovReg(dstQ, 0)
+                        emit8(0x58)
+                        cgRegsUsed = cgRegsUsed | (1 << dstQ)
+                        return dstQ
+                    end
+                    cgRegsUsed = cgRegsUsed | 1
+                    return 0
+                end
+            end
+        end
         var saveRax4: int = 0
         if (cgRegsUsed & 1) != 0 && tempReg != 0 && rightReg != 0
             saveRax4 = 1
@@ -1832,6 +2024,65 @@ func cgEmitBinaryInt(op: int, left: int, right: int) -> int
         cgRegsUsed = cgRegsUsed | 1
         return 0
     else if cgStrIs(op, "%") == 1 || cgStrIs(op, "//") == 1
+        if cgWordSize != 32 && azTag(right) == N_NUMBER
+            var kmB: int = cgPow2LogQ(right)
+            if kmB >= 0 && kmB <= 63
+                var scMB: int = rightReg
+                if scMB == 0
+                    scMB = findFreeRegOtherThan(cgRegsUsed, 0)
+                end
+                if scMB >= 0 && scMB != tempReg
+                    var lmB: int = newLabel()
+                    var saveRaxM: int = 0
+                    if (cgRegsUsed & 1) != 0 && tempReg != 0 && rightReg != 0
+                        saveRaxM = 1
+                    end
+                    if saveRaxM == 1
+                        emit8(0x50)
+                    end
+                    emitMovReg(0, tempReg)
+                    emitMovReg(scMB, 0)
+                    if kmB <= 31
+                        emitAndImm(0, (1 << kmB) - 1)
+                    else
+                        emitShlImm(0, 64 - kmB)
+                        emitShrImm(0, 64 - kmB)
+                    end
+                    emitJccRaw(0x84, lmB)
+                    emitTestSelfW(scMB)
+                    emitJccRaw(0x89, lmB)
+                    var dvMB: int = cgNumVal(right)
+                    if dvMB < 0
+                        dvMB = 0 - dvMB
+                    end
+                    if dvMB <= 1073741824
+                        emitSubD(0, dvMB)
+                    else
+                        emitMovRImmW(scMB, dvMB)
+                        if cgWordSize != 32
+                            emit8(0x48)
+                        end
+                        emit8(0x29)
+                        emit8(0xC0 | (0 << 3) | (scMB & 7))
+                    end
+                    emitLabel(lmB)
+                    freeReg(scMB)
+                    if rightReg != 0 && scMB != rightReg
+                        freeReg(rightReg)
+                    end
+                    freeReg(tempReg)
+                    if saveRaxM == 1
+                        var dstM: int = findFreeRegOtherThan(cgRegsUsed, 0)
+                        emitMovReg(dstM, 0)
+                        emit8(0x58)
+                        cgRegsUsed = cgRegsUsed | (1 << dstM)
+                        return dstM
+                    end
+                    cgRegsUsed = cgRegsUsed | 1
+                    return 0
+                end
+            end
+        end
         var saveRax5: int = 0
         if (cgRegsUsed & 1) != 0 && tempReg != 0 && rightReg != 0
             saveRax5 = 1
@@ -1906,6 +2157,18 @@ func cgEmitBinaryInt(op: int, left: int, right: int) -> int
         freeReg(rightReg)
         return tempReg
     else if cgStrIs(op, "<<") == 1 || cgStrIs(op, ">>") == 1
+        if azTag(right) == N_NUMBER
+            var shvB: int = cgNumVal(right) & 63
+            if cgStrIs(op, "<<") == 1
+                emitShlImm(tempReg, shvB)
+            else
+                emitShrImm(tempReg, shvB)
+            end
+            if rightReg != 0
+                freeReg(rightReg)
+            end
+            return tempReg
+        end
         var saveRcx6: int = 0
         if (cgRegsUsed & 2) != 0 && rightReg != 1
             saveRcx6 = 1
