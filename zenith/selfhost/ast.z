@@ -105,17 +105,16 @@ const N_INTERFACE: int = 104
 const NZ: int = 18
 const TYPEW: int = 6
 
-const NODE_CAP: int = 262144
-const SIDE_CAP: int = 2097152
-const TMP_CAP: int = 1048576
+# Ёмкости арен — не жёсткий потолок, а стартовый размер: при исчерпании
+# буфера он удваивается (azGrow*), поэтому «AST too large» больше не
+# упирается в размер исходника. Стартовые значения — те же, что были раньше.
 # Строковый раздел ZAST: каждая строка = [u32 len][bytes], сюда же копируются
-# все идентификаторы и литералы spliced-исходника. 4 МиБ вместо 2 МиБ — туда
-# же входят 8×64 КиБ литералов src/cg_httpdl_blob.z (≈478 КиБ), которые иначе
-# роняли парсер в "AST too large". NODE_CAP поднят до 256К по той же
-# причине: emit8-пачка cgEmitVkLoader (стабы libc) роняла парсер на
-# последних функциях spliced-исходника (_cgfront.z).
-const STR_CAP_AST: int = 4194304
-const SIG_CAP: int = 65536
+# все идентификаторы и литералы spliced-исходника; стартовая ёмкость — 4 МиБ.
+var gNodeCap: int = 262144
+var gSideCap: int = 2097152
+var gTmpCap: int = 1048576
+var gStrCap: int = 4194304
+var gSigCap: int = 65536
 const LIST_DEPTH: int = 512
 
 var gNodeBase: int = 0
@@ -167,16 +166,88 @@ func azAlloc()
     if gNodeBase != 0
         return
     end
-    gNodeBase = alloc(NODE_CAP * NZ * 4)
-    gSideBase = alloc(SIDE_CAP * 4)
-    gTmpBase = alloc(TMP_CAP * 4)
-    gStrBase = alloc(STR_CAP_AST)
-    gSigBase = alloc(SIG_CAP)
+    gNodeBase = alloc(gNodeCap * NZ * 4)
+    gSideBase = alloc(gSideCap * 4)
+    gTmpBase = alloc(gTmpCap * 4)
+    gStrBase = alloc(gStrCap)
+    gSigBase = alloc(gSigCap)
     var i: int = 0
     while i < 64
         gH[i] = 0
         i = i + 1
     end
+end
+
+# ---- рост арен ----
+# Копирует oldBytes байт из oldBase в свежий буфер newBytes и возвращает его
+# базу. Старый буфер не освобождается (bump-heap), поэтому суммарная память
+# при удвоении — примерно вдвое больше итоговой.
+func azGrowBytes(oldBase: int, oldBytes: int, newBytes: int) -> int
+    var nb: int = alloc(newBytes)
+    if nb == 0
+        return 0
+    end
+    var i: int = 0
+    while i < oldBytes
+        poke8(nb + i, peek8(oldBase + i))
+        i = i + 1
+    end
+    return nb
+end
+
+func azGrowNodes() -> int
+    var nc: int = gNodeCap * 2
+    var nb: int = azGrowBytes(gNodeBase, gNodeCount * NZ * 4, nc * NZ * 4)
+    if nb == 0
+        return 0
+    end
+    gNodeBase = nb
+    gNodeCap = nc
+    return 1
+end
+
+func azGrowSide() -> int
+    var nc: int = gSideCap * 2
+    var nb: int = azGrowBytes(gSideBase, gSideUsed * 4, nc * 4)
+    if nb == 0
+        return 0
+    end
+    gSideBase = nb
+    gSideCap = nc
+    return 1
+end
+
+func azGrowTmp() -> int
+    var nc: int = gTmpCap * 2
+    var nb: int = azGrowBytes(gTmpBase, gTmpUsed * 4, nc * 4)
+    if nb == 0
+        return 0
+    end
+    gTmpBase = nb
+    gTmpCap = nc
+    return 1
+end
+
+func azGrowStr() -> int
+    var nc: int = gStrCap * 2
+    var nb: int = azGrowBytes(gStrBase, gStrUsed, nc)
+    if nb == 0
+        return 0
+    end
+    gStrBase = nb
+    gStrCap = nc
+    return 1
+end
+
+func azGrowSig() -> int
+    var nc: int = gSigCap * 2
+    var nb: int = azGrowBytes(gSigBase, gSigUsed, nc)
+    if nb == 0
+        return 0
+    end
+    gSigBase = nb
+    gSigCap = nc
+    return 1
 end
 
 func azReset()
@@ -216,9 +287,11 @@ func azNodeAddr(id: int) -> int
 end
 
 func azNew(tag: int, line: int) -> int
-    if gNodeCount >= NODE_CAP
+    if gNodeCount >= gNodeCap
+        if azGrowNodes() == 0
         gAstFull = 1
-        return 0
+            return 0
+        end
     end
     var id: int = gNodeCount
     gNodeCount = gNodeCount + 1
@@ -255,9 +328,11 @@ func azStr(p: int, len: int) -> int
     if len < 0
         len = 0
     end
-    if gStrUsed + 4 + len > STR_CAP_AST
+    while gStrUsed + 4 + len > gStrCap
+        if azGrowStr() == 0
         gAstFull = 1
-        return 0
+            return 0
+        end
     end
     var id: int = gStrUsed
     poke32(gStrBase + id, len)
@@ -378,9 +453,11 @@ func azListBegin() -> int
 end
 
 func azListPush(w: int)
-    if gTmpUsed >= TMP_CAP
+    if gTmpUsed >= gTmpCap
+        if azGrowTmp() == 0
         gAstFull = 1
-        return
+            return
+        end
     end
     poke32(gTmpBase + gTmpUsed * 4, w)
     gTmpUsed = gTmpUsed + 1
@@ -401,12 +478,14 @@ func azListEnd() -> int
     if n < 0
         n = 0
     end
-    if gSideUsed + n > SIDE_CAP
+    while gSideUsed + n > gSideCap
+        if azGrowSide() == 0
         gAstFull = 1
-        gLStart = 0
-        gLLen = 0
-        gTmpUsed = mark
-        return 0
+            gLStart = 0
+            gLLen = 0
+            gTmpUsed = mark
+            return 0
+        end
     end
     gLStart = gSideUsed
     var i: int = 0
@@ -421,9 +500,11 @@ func azListEnd() -> int
 end
 
 func azSideW(w: int) -> int
-    if gSideUsed >= SIDE_CAP
+    while gSideUsed >= gSideCap
+        if azGrowSide() == 0
         gAstFull = 1
-        return 0
+            return 0
+        end
     end
     var id: int = gSideUsed
     poke32(gSideBase + id * 4, w)
@@ -434,11 +515,13 @@ end
 # копия n слов side[start..] в новый участок side (для вставки в начало
 # уже закрытого списка при лоуэринге) -> gLStart/gLLen
 func azSideCopy(start: int, len: int) -> int
-    if gSideUsed + len > SIDE_CAP
+    while gSideUsed + len > gSideCap
+        if azGrowSide() == 0
         gAstFull = 1
-        gLStart = 0
-        gLLen = 0
-        return 0
+            gLStart = 0
+            gLLen = 0
+            return 0
+        end
     end
     gLStart = gSideUsed
     var i: int = 0
@@ -484,9 +567,11 @@ end
 func azSigFromList(paramsStart: int, paramsLen: int, retFrom: int) -> int
     var n: int = paramsLen / TYPEW
     var need: int = 4 + (n + 1) * TYPEW * 4
-    if gSigUsed + need > SIG_CAP
+    while gSigUsed + need > gSigCap
+        if azGrowSig() == 0
         gAstFull = 1
-        return 0
+            return 0
+        end
     end
     var id: int = gSigUsed
     poke32(gSigBase + id, n)
@@ -512,9 +597,9 @@ func azAddFunc(id: int)
         gFuncIds[gFuncN] = id
         gFuncN = gFuncN + 1
     end
-    if id >= NODE_CAP
+    if id >= gNodeCap
         gAstFull = 1
-    end
+        end
 end
 
 func azAddGlobal(id: int)

@@ -1,0 +1,53 @@
+app linux
+
+func f1(p: string, fl: int) -> int
+  return file_open(p, fl)
+end
+
+func f2(fd: int, b: string, l: int) -> int
+  return file_write(fd, b, l)
+end
+
+func f3(fd: int, b: string, l: int) -> int
+  return file_read(fd, b, l)
+end
+
+func f4(fd: int, b: string, l: int, off: int) -> int
+  return file_pread(fd, b, l, off)
+end
+
+func f5(fd: int, b: string, l: int, off: int) -> int
+  return file_pwrite(fd, b, l, off)
+end
+
+func f6(fd: int) -> int
+  return file_close(fd)
+end
+
+func f7(fd: int) -> int
+  return file_size(fd)
+end
+
+func f8(fd: int, off: int, w: int) -> int
+  return file_lseek(fd, off, w)
+end
+
+func f9(fd: int) -> int
+  return file_fsync(fd)
+end
+
+func f10(fd: int, l: int) -> int
+  return file_truncate(fd, l)
+end
+
+func f11(p: string) -> int
+  return file_unlink(p)
+end
+
+func f12(o: string, n: string) -> int
+  return file_rename(o, n)
+end
+
+func f13(p: string, m: int) -> int
+  return file_mkdir(p, m)
+end

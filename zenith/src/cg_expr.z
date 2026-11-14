@@ -1,7 +1,7 @@
 # src/cg_expr.z — ход по AST: эмиттеры выражений, emitExpr, emitStmt, пул строк.
 # Всё, что умеет ветвиться по ZAST: унарные/бинарные/вызовы/доступы,
 # точки разрешения (`emitExpr`), эмиттеры инструкций (`emitStmt`,
-# пока — ветка N_RETURN), строковый пул и заглушка `cgEmitCallExpr`.
+# пока — ветка N_RETURN), строковый пул и распределение регистров на основе linear scan `cgEmitCallExpr`.
 # Слой самый верхний из внутренних: ему нужны и типы, и эмиттер, и ZAST.
 #
 # Use-chain (strictly linear — parseRun does not dedup spliced modules, so a
@@ -83,6 +83,11 @@ end
 func cgErrIsPlain() -> int
     return cgErrPlain
 end
+
+# ---- линейное распределение регистров и спиллинг (движок в iralloc.z) ----
+# iralloc.z сплайсится ровно один раз: у него нет собственных `use`, поэтому
+# ромба в use-графе не возникает (parseRun не дедуплицирует модули).
+use iralloc
 
 # ---- expression walk helpers ----
 
@@ -326,6 +331,19 @@ func cgEmitStructAddrR10(e: int)
             end
         end
     end
+    # Generic shapes (array element, deref, member rooted at a call) go
+    # through the lvalue walker, then move the address into r10.
+    var gr: int = cgEmitAddrOfExpr(e)
+    if gr != 10
+        var grex: int = 0x4C
+        if gr >= 8
+            grex = grex | 1
+        end
+        emit8(grex)
+        emit8(0x8B)
+        emit8(0xC0 | (2 << 3) | (gr & 7))
+        freeReg(gr)
+    end
 end
 
 # ---- emitStructRegs (codegen.cpp:1291) ----
@@ -464,6 +482,42 @@ func cgEmitAddrOfExpr(e: int) -> int
         emitAdd(idx, base2)
         freeReg(base2)
         return idx
+    end
+    # Address of a big struct RETURN value (codegen.cpp:1570..1599). The
+    # callee leaves >24 B in __retbuf, 9..24 B in rax:rdx:r10; park the
+    # register form in __retbuf too so callers see one uniform address.
+    if cgTag(e) == N_CALL
+        var ct: int = cgExprType(e)
+        var csz: int = 0
+        if cgTIsPtr(ct) == 0
+            csz = cgStructTypeSize(ct)
+        end
+        if csz > 8 && cgRetBufNeeded != 0
+            cgEmitExpr(e)
+            freeReg(0)
+            var rr: int = allocReg()
+            if csz > 24
+                emitGlobalLeaReg(rr, cgRetBufOff)
+            else
+                emit8(0x48)
+                emit8(0x89)
+                emit8(0x05)
+                cgPushGlobalFix(cgCodeLen, cgGlobalsRVA + cgRetBufOff)
+                emit32(0)
+                emit8(0x48)
+                emit8(0x89)
+                emit8(0x15)
+                cgPushGlobalFix(cgCodeLen, cgGlobalsRVA + cgRetBufOff + 8)
+                emit32(0)
+                emit8(0x4C)
+                emit8(0x89)
+                emit8(0x15)
+                cgPushGlobalFix(cgCodeLen, cgGlobalsRVA + cgRetBufOff + 16)
+                emit32(0)
+                emitGlobalLeaReg(rr, cgRetBufOff)
+            end
+            return rr
+        end
     end
     var r9: int = allocReg()
     emitMovRegImm(r9, 0)
@@ -1519,377 +1573,50 @@ func cgEmitBinaryInt(op: int, left: int, right: int) -> int
     end
 
     var leftReg: int = cgEmitExpr(left)
-    var tempReg: int = allocReg()
+    var tempReg: int = iaAllocGP()
 
     if tempReg < 0
-        if cgStrIs(op, "+") == 1 || cgStrIs(op, "-") == 1 || cgStrIs(op, "*") == 1 || cgStrIs(op, "&") == 1 || cgStrIs(op, "|") == 1 || cgStrIs(op, "^") == 1
-            # All GPRs busy: spill the left operand and combine it into the
-            # right register with a memory-operand form of the instruction —
-            # popping into a guessed register could clobber a live value.
-            emit8(0x50 + leftReg)
-            var r1: int = cgEmitExpr(right)
-            cgScaleRight(r1, ptrStride)
-            if cgStrIs(op, "+") == 1
-                if cgWordSize == 64
-                    emit8(0x48)
-                end
-                emit8(0x03)
-                emit8(0x04 | ((r1 & 7) << 3))
-                emit8(0x24)
-            else if cgStrIs(op, "-") == 1
-                if cgWordSize == 64
-                    emit8(0x48)
-                end
-                emit8(0xF7)
-                emit8(0xD8 | (r1 & 7))
-                if cgWordSize == 64
-                    emit8(0x48)
-                end
-                emit8(0x03)
-                emit8(0x04 | ((r1 & 7) << 3))
-                emit8(0x24)
-            else if cgStrIs(op, "*") == 1
-                if cgWordSize == 64
-                    emit8(0x48)
-                end
-                emit8(0x0F)
-                emit8(0xAF)
-                emit8(0x04 | ((r1 & 7) << 3))
-                emit8(0x24)
-            else if cgStrIs(op, "&") == 1
-                if cgWordSize == 64
-                    emit8(0x48)
-                end
-                emit8(0x23)
-                emit8(0x04 | ((r1 & 7) << 3))
-                emit8(0x24)
-            else if cgStrIs(op, "|") == 1
-                if cgWordSize == 64
-                    emit8(0x48)
-                end
-                emit8(0x0B)
-                emit8(0x04 | ((r1 & 7) << 3))
-                emit8(0x24)
-            else
-                # "^"
-                if cgWordSize == 64
-                    emit8(0x48)
-                end
-                emit8(0x33)
-                emit8(0x04 | ((r1 & 7) << 3))
-                emit8(0x24)
-            end
-            if cgWordSize == 64
-                emit8(0x48)
-            end
-            emit8(0x83)
-            emit8(0xC4)
-            emit8(0x08)
-            freeReg(leftReg)
-            return r1
-        end
-
-        # Other operators with every GPR busy: pop the left value back into a
-        # freshly allocated register.
-        emit8(0x50 + leftReg)
-        var r2: int = cgEmitExpr(right)
-        cgScaleRight(r2, ptrStride)
-        var popReg: int = allocReg()
-        if popReg < 0
-            if r2 == 0
-                popReg = 1
-            else
-                popReg = 0
-            end
-        end
-        emit8(0x58 + popReg)
-        if cgStrIs(op, "+") == 1
-            emitAdd(popReg, r2)
-            freeReg(r2)
-            return popReg
-        else if cgStrIs(op, "-") == 1
-            emitSub(popReg, r2)
-            freeReg(r2)
-            return popReg
-        else if cgStrIs(op, "*") == 1
-            emitImul(popReg, r2)
-            freeReg(r2)
-            return popReg
-        else if cgStrIs(op, "/") == 1
-            if cgWordSize != 32 && azTag(right) == N_NUMBER
-                var kq: int = cgPow2LogQ(right)
-                if kq >= 0 && kq <= 63
-                    var scA: int = r2
-                    if scA == 0
-                        scA = findFreeRegOtherThan(cgRegsUsed, 0)
-                    end
-                    if scA >= 0 && scA != popReg
-                        var lq: int = newLabel()
-                        var negA: int = 0
-                        var dv: int = cgNumVal(right)
-                        if dv < 0
-                            negA = 1
-                        end
-                        emitMovReg(0, popReg)
-                        emitMovReg(scA, 0)
-                        emitSarImm(0, kq)
-                        emitTestSelfW(scA)
-                        emitJccRaw(0x89, lq)
-                        if kq <= 31
-                            emitAndImm(scA, (1 << kq) - 1)
-                        else
-                            emitShlImm(scA, 64 - kq)
-                            emitShrImm(scA, 64 - kq)
-                        end
-                        emitJccRaw(0x84, lq)
-                        emitAddImmW(0, 1)
-                        emitLabel(lq)
-                        if negA == 1
-                            emitNegR(0)
-                        end
-                        freeReg(scA)
-                        if r2 != 0 && scA != r2
-                            freeReg(r2)
-                        end
-                        if popReg != 0
-                            freeReg(popReg)
-                        end
-                        cgRegsUsed = cgRegsUsed | 1
-                        return 0
-                    end
-                end
-            end
-            var saveRdx2: int = 0
-            if (cgRegsUsed & 4) != 0 && r2 != 2 && popReg != 2
-                saveRdx2 = 1
-            end
-            if saveRdx2 == 1
-                emit8(0x52)
-            end
-            if r2 == 0 && popReg == 1
-                emit8(0x48)
-                emit8(0x87)
-                emit8(0xC1)
-            else
-                emitMovReg(0, popReg)
-                emit8(0x50 + r2)
-                emit8(0x59)
-            end
-            if cgWordSize == 32
-                emit8(0x99)
-            else
-                emit8(0x48)
-                emit8(0x99)
-            end
-            if cgWordSize == 32
-                emit8(0xF7)
-            else
-                emit8(0x48)
-                emit8(0xF7)
-            end
-            emit8(0xF9)
-            if saveRdx2 == 1
-                emit8(0x5A)
-            end
-            freeReg(popReg)
-            freeReg(r2)
-            cgRegsUsed = cgRegsUsed | 1
-            return 0
-        else if cgStrIs(op, "%") == 1 || cgStrIs(op, "//") == 1
-            if cgWordSize != 32 && azTag(right) == N_NUMBER
-                var km: int = cgPow2LogQ(right)
-                if km >= 0 && km <= 63
-                    var scM: int = r2
-                    if scM == 0
-                        scM = findFreeRegOtherThan(cgRegsUsed, 0)
-                    end
-                    if scM >= 0 && scM != popReg
-                        var lm: int = newLabel()
-                        emitMovReg(0, popReg)
-                        emitMovReg(scM, 0)
-                        if km <= 31
-                            emitAndImm(0, (1 << km) - 1)
-                        else
-                            emitShlImm(0, 64 - km)
-                            emitShrImm(0, 64 - km)
-                        end
-                        emitJccRaw(0x84, lm)
-                        emitTestSelfW(scM)
-                        emitJccRaw(0x89, lm)
-                        var dvM: int = cgNumVal(right)
-                        if dvM < 0
-                            dvM = 0 - dvM
-                        end
-                        if dvM <= 1073741824
-                            emitSubD(0, dvM)
-                        else
-                            emitMovRImmW(scM, dvM)
-                            if cgWordSize != 32
-                                emit8(0x48)
-                            end
-                            emit8(0x29)
-                            emit8(0xC0 | (0 << 3) | (scM & 7))
-                        end
-                        emitLabel(lm)
-                        freeReg(scM)
-                        if r2 != 0 && scM != r2
-                            freeReg(r2)
-                        end
-                        if popReg != 0
-                            freeReg(popReg)
-                        end
-                        cgRegsUsed = cgRegsUsed | 1
-                        return 0
-                    end
-                end
-            end
-            var saveRdx3: int = 0
-            if (cgRegsUsed & 4) != 0 && r2 != 2 && popReg != 2
-                saveRdx3 = 1
-            end
-            if saveRdx3 == 1
-                emit8(0x52)
-            end
-            if r2 == 0 && popReg == 1
-                emit8(0x48)
-                emit8(0x87)
-                emit8(0xC1)
-            else
-                emitMovReg(0, popReg)
-                emit8(0x50 + r2)
-                emit8(0x59)
-            end
-            if cgWordSize == 32
-                emit8(0x99)
-            else
-                emit8(0x48)
-                emit8(0x99)
-            end
-            if cgWordSize == 32
-                emit8(0xF7)
-            else
-                emit8(0x48)
-                emit8(0xF7)
-            end
-            emit8(0xF9)
-            if cgWordSize == 32
-                emit8(0x89)
-            else
-                emit8(0x48)
-                emit8(0x89)
-            end
-            emit8(0xD0)
-            if saveRdx3 == 1
-                emit8(0x5A)
-            end
-            freeReg(popReg)
-            freeReg(r2)
-            cgRegsUsed = cgRegsUsed | 1
-            return 0
-        else if cgStrIs(op, "&") == 1
-            emitAnd(popReg, r2)
-            freeReg(r2)
-            return popReg
-        else if cgStrIs(op, "|") == 1
-            emitOr(popReg, r2)
-            freeReg(r2)
-            return popReg
-        else if cgStrIs(op, "^") == 1
-            emitXor(popReg, r2)
-            freeReg(r2)
-            return popReg
-        else if cgStrIs(op, "<<") == 1 || cgStrIs(op, ">>") == 1
-            if azTag(right) == N_NUMBER
-                var shvA: int = cgNumVal(right) & 63
-                if popReg != 0
-                    emitMovReg(0, popReg)
-                end
-                if cgStrIs(op, "<<") == 1
-                    emitShlImm(0, shvA)
-                else
-                    emitShrImm(0, shvA)
-                end
-                if r2 != 0
-                    freeReg(r2)
-                end
-                if popReg != 0
-                    freeReg(popReg)
-                end
-                cgRegsUsed = cgRegsUsed | 1
-                return 0
-            end
-            var popReg2: int = popReg
-            var valueInRcx: int = 0
-            if popReg2 == 1 && r2 != 1
-                valueInRcx = 1
-                if r2 == 0
-                    popReg2 = 2
-                else
-                    popReg2 = 0
-                end
-            end
-            var saveRcx2: int = 0
-            if r2 != 1
-                saveRcx2 = 1
-            end
-            if saveRcx2 == 1
-                emit8(0x51)
-            end
-            if r2 != 1
-                emit8(0x50 + r2)
-                if valueInRcx == 1
-                    emitMovReg(0, 1)
-                else
-                    emitMovReg(0, popReg2)
-                end
-                emit8(0x59)
-            else
-                emitMovReg(0, popReg2)
-            end
-            if cgStrIs(op, "<<") == 1
-                if cgWordSize == 32
-                    emit8(0xD3)
-                else
-                    emit8(0x48)
-                    emit8(0xD3)
-                end
-                emit8(0xE0)
-            else
-                if cgWordSize == 32
-                    emit8(0xD3)
-                else
-                    emit8(0x48)
-                    emit8(0xD3)
-                end
-                emit8(0xE8)
-            end
-            if saveRcx2 == 1
-                emit8(0x59)
-            end
-            freeReg(popReg2)
-            freeReg(r2)
-            cgRegsUsed = cgRegsUsed | 1
-            return 0
-        else if cgIsCmpOp(op) == 1
-            emit8(0x48)
-            emit8(0x39)
-            emit8(0xC0 + popReg + r2 * 8)
-            emitMovRegImm(r2, 0)
-            var endLabel: int = newLabel()
-            cgEmitJccSkip(op, endLabel)
-            emitMovRegImm(r2, 1)
-            emitLabel(endLabel)
-            freeReg(popReg)
-            return r2
-        else
-            freeReg(popReg)
-            freeReg(r2)
-            return r2
-        end
+        # Давление на пул: свободных GP-регистров нет. Профессиональный
+        # спилл-фолбэк из iralloc.z: парковка левого операнда на стек,
+        # обход правого поддерева с освобождённым регистром и комбайн
+        # с правым операндом-памятью. Обычный путь ниже не меняет ни байта.
+        return iaSpillBinaryGP(op, leftReg, right, ptrStride)
     end
 
     emitMovReg(tempReg, leftReg)
     freeReg(leftReg)
+    # Литерал-правый: immediate-формы БЕЗ вычисления правого операнда —
+    # нет ни мёртвого mov eax,imm, ни push/pop-спилла KeepAlive (C-фикс).
+    # Остальные операнды/операции идут обычным путём ниже.
+    if azTag(right) == N_NUMBER
+        var lv: int = cgNumVal(right)
+        if cgStrIs(op, "<<") == 1
+            emitShlImm(tempReg, lv & 63)
+            return tempReg
+        end
+        if cgStrIs(op, ">>") == 1
+            emitShrImm(tempReg, lv & 63)
+            return tempReg
+        end
+        if lv >= -2147483648 && lv <= 2147483647
+            if cgStrIs(op, "*") == 1
+                emitImulImm(tempReg, lv)
+                return tempReg
+            end
+            if cgStrIs(op, "&") == 1
+                emitAndImm(tempReg, lv)
+                return tempReg
+            end
+            if cgStrIs(op, "|") == 1
+                emitOrImm(tempReg, lv)
+                return tempReg
+            end
+            if cgStrIs(op, "^") == 1
+                emitXorImm(tempReg, lv)
+                return tempReg
+            end
+        end
+    end
     # A call inside the right operand would clobber tempReg, so keep it alive
     # on the stack across the evaluation.
     cgKeepReg = tempReg
@@ -1919,7 +1646,7 @@ func cgEmitBinaryInt(op: int, left: int, right: int) -> int
             if kqB >= 0 && kqB <= 63
                 var scB: int = rightReg
                 if scB == 0
-                    scB = findFreeRegOtherThan(cgRegsUsed, 0)
+                    scB = iaFindFreeRegOtherThan(cgRegsUsed, 0)
                 end
                 if scB >= 0 && scB != tempReg
                     var lqB: int = newLabel()
@@ -2029,7 +1756,7 @@ func cgEmitBinaryInt(op: int, left: int, right: int) -> int
             if kmB >= 0 && kmB <= 63
                 var scMB: int = rightReg
                 if scMB == 0
-                    scMB = findFreeRegOtherThan(cgRegsUsed, 0)
+                    scMB = iaFindFreeRegOtherThan(cgRegsUsed, 0)
                 end
                 if scMB >= 0 && scMB != tempReg
                     var lmB: int = newLabel()
@@ -2157,18 +1884,6 @@ func cgEmitBinaryInt(op: int, left: int, right: int) -> int
         freeReg(rightReg)
         return tempReg
     else if cgStrIs(op, "<<") == 1 || cgStrIs(op, ">>") == 1
-        if azTag(right) == N_NUMBER
-            var shvB: int = cgNumVal(right) & 63
-            if cgStrIs(op, "<<") == 1
-                emitShlImm(tempReg, shvB)
-            else
-                emitShrImm(tempReg, shvB)
-            end
-            if rightReg != 0
-                freeReg(rightReg)
-            end
-            return tempReg
-        end
         var saveRcx6: int = 0
         if (cgRegsUsed & 2) != 0 && rightReg != 1
             saveRcx6 = 1
@@ -2272,6 +1987,11 @@ func cgEmitBinaryFloat(op: int, left: int, right: int) -> int
         leftSpilled = 1
     else
         leftXmm = cgEmitFloatExpr(left)
+    end
+    # Давление на XMM-файл (все 8 заняты): фолбэк iralloc.z — парковка левого
+    # операнда, обход правого и комбайн с памятью. Обычный путь не меняется.
+    if leftSpilled == 0 && iaFreeXmm() == 0
+        return iaSpillBinaryXmm(op, leftXmm, right)
     end
     var rightXmm: int = cgEmitFloatExpr(right)
     if leftSpilled == 1
@@ -3295,7 +3015,7 @@ func cgEmitHeapBump()
     emit8(0x48)
     emit8(0x81)
     emit8(0xF9)
-    emit32(64 * 1024 * 1024)
+    emit32(512 * 1024 * 1024)
     var haFail: int = newLabel()
     emitJccRaw(0x87, haFail)
     emit8(0x48)
@@ -3547,8 +3267,688 @@ func cgDlAsk(textIdx: int, textLen: int, yesLabel: int, noLabel: int, declined: 
     end
 end
 
+# Общая heap-последовательность alloc: rcx = размер полезной нагрузки ->
+# rax = указатель на данные (0 при исчерпании 64МБ heap). Клобберит
+# rax/rbx/rcx/rdx, не трогает rsi/rdi. Байты в точности повторяют прежнюю
+# inline-последовательность arm'а alloc (паритет не меняется).
+func cgEmitHeapAllocSeq()
+    emit8(0x48)
+    emit8(0x83)
+    emit8(0xC1)
+    emit8(15)
+    emit8(0x48)
+    emit8(0x83)
+    emit8(0xE1)
+    emit8(0xF0)
+    emit8(0x48)
+    emit8(0x83)
+    emit8(0xC1)
+    emit8(16)
+    emit8(0x48)
+    emit8(0x89)
+    emit8(0xCB)
+    emit8(0x48)
+    emit8(0x8D)
+    emit8(0x05)
+    cgPushHeapFix(cgCodeLen, cgHeapAreaRVA)
+    emit32(0)
+    var hBump: int = newLabel()
+    var hFail: int = newLabel()
+    var hDone: int = newLabel()
+    emit8(0x48)
+    emit8(0x8B)
+    emit8(0x15)
+    cgPushHeapFix(cgCodeLen, cgHeapFreeHeadRVA)
+    emit32(0)
+    emit8(0x48)
+    emit8(0x85)
+    emit8(0xD2)
+    emitJccRaw(0x84, hBump)
+    emit8(0x48)
+    emit8(0x8B)
+    emit8(0x4A)
+    emit8(8)
+    emit8(0x48)
+    emit8(0x39)
+    emit8(0xD9)
+    emitJccRaw(0x82, hBump)
+    emit8(0x48)
+    emit8(0x8B)
+    emit8(0x0A)
+    emit8(0x48)
+    emit8(0x89)
+    emit8(0x0D)
+    cgPushHeapFix(cgCodeLen, cgHeapFreeHeadRVA)
+    emit32(0)
+    emit8(0x31)
+    emit8(0xC9)
+    emit8(0x48)
+    emit8(0x89)
+    emit8(0x0A)
+    emit8(0x48)
+    emit8(0x8D)
+    emit8(0x42)
+    emit8(0x10)
+    emitJmp(hDone)
+    emitLabel(hBump)
+    emit8(0x48)
+    emit8(0x8B)
+    emit8(0x15)
+    cgPushHeapFix(cgCodeLen, cgHeapOffsetRVA)
+    emit32(0)
+    emit8(0x48)
+    emit8(0x89)
+    emit8(0xD1)
+    emit8(0x48)
+    emit8(0x01)
+    emit8(0xD9)
+    emit8(0x48)
+    emit8(0x81)
+    emit8(0xF9)
+    emit32(512 * 1024 * 1024)
+    emitJccRaw(0x87, hFail)
+    emit8(0x48)
+    emit8(0x89)
+    emit8(0x0D)
+    cgPushHeapFix(cgCodeLen, cgHeapOffsetRVA)
+    emit32(0)
+    emit8(0x48)
+    emit8(0x89)
+    emit8(0x5C)
+    emit8(0x10)
+    emit8(8)
+    emit8(0x48)
+    emit8(0x8D)
+    emit8(0x44)
+    emit8(0x10)
+    emit8(16)
+    emitJmp(hDone)
+    emitLabel(hFail)
+    emit8(0x48)
+    emit8(0x31)
+    emit8(0xC0)
+    emitLabel(hDone)
+end
+
+# Общая heap-последовательность free: rcx = указатель на данные; блок
+# (rcx-16) уходит в free-list. Клобберит rax/rdx.
+func cgEmitHeapFreeSeq()
+    emit8(0x48)
+    emit8(0x8D)
+    emit8(0x41)
+    emit8(0xF0)
+    emit8(0x48)
+    emit8(0x8B)
+    emit8(0x15)
+    cgPushHeapFix(cgCodeLen, cgHeapFreeHeadRVA)
+    emit32(0)
+    emit8(0x48)
+    emit8(0x89)
+    emit8(0x10)
+    emit8(0x48)
+    emit8(0x89)
+    emit8(0x05)
+    cgPushHeapFix(cgCodeLen, cgHeapFreeHeadRVA)
+    emit32(0)
+end
+
+# ============ динамические массивы `[]T` ============
+#
+# Представление: слот переменной — указатель p на данные; заголовок лежит по
+# отрицательным смещениям: [p-16] = len (элементов), [p-8] = cap. Элементы
+# (8-байтные) лежат по p + i*8. Блок выделяется как alloc(16 + cap*8), т.е.
+# данные = блок+16, поэтому free(p-16) — штатный heap-блок.
+
+# exit(1) — аварийное завершение (arrPop из пустого массива, OOM при росте).
+func cgEmitExit1()
+    emit8(0xB8)
+    emit32(60)
+    emit8(0xBF)
+    emit32(1)
+    emit8(0x0F)
+    emit8(0x05)
+end
+
+# Хвост arm'ов динамических массивов: результат в rax, live-регистры
+# вызывающего восстанавливаются из spill-области (образец — хвост alloc-arm).
+func cgArrResultTail(saved: int) -> int
+    cgRegsUsed = 0
+    var r: int = allocReg()
+    if r != 0
+        emitMovReg(r, 0)
+        freeReg(0)
+    end
+    cgRegsUsed = saved & ~(1 << r)
+    reloadRegs()
+    cgRegsUsed = saved | (1 << r)
+    if r < 0
+        return 0
+    end
+    return r
+end
+
+# Тип элемента `[]T`-переменной: pointee типа переменной (копия с isPtr=0 в
+# scratch-слоте — ZAST-типы read-only). -1, если переменная не найдена.
+func cgArrElemType(vi: int) -> int
+    var et: int = cgTyNew()
+    var tw: int = 0
+    while tw < CG_TYPEW
+        poke32(et + tw * 4, peek32(cgViType[vi] + tw * 4))
+        tw = tw + 1
+    end
+    poke32(et + 8, 0)
+    return et
+end
+
+# arrLen(p) -> int: длина (0 для нулевого указателя).
+func cgEmitArrLen(c: int) -> int
+    var saved: int = cgRegsUsed
+    spillRegs()
+    cgRegsUsed = 0
+    var r: int = cgEmitExpr(cgCallArg(c, 0))
+    if r != 0
+        emitMovReg(0, r)
+        freeReg(r)
+    end
+    var z: int = newLabel()
+    var d: int = newLabel()
+    emit8(0x48)
+    emit8(0x85)
+    emit8(0xC0)
+    emitJccRaw(0x84, z)
+    emit8(0x48)
+    emit8(0x8B)
+    emit8(0x40)
+    emit8(0xF0)
+    emitJmp(d)
+    emitLabel(z)
+    emit8(0x31)
+    emit8(0xC0)
+    emitLabel(d)
+    return cgArrResultTail(saved)
+end
+
+# argc-проверка и поиск переменной для arrPush/arrPop/arrFree: аргумент 0
+# обязан быть простой переменной (builtins обновляют сам слот массива).
+func cgArrVarArg(c: int) -> int
+    var a0: int = cgCallArg(c, 0)
+    if cgTag(a0) != N_IDENT
+        cgErrSet("array builtin: first argument must be a variable")
+        return -1
+    end
+    var vi: int = cgVarFind(cgF(a0, 0))
+    if vi < 0
+        cgErrSet("array builtin: unknown variable '")
+        cgErrAppendStrId(cgF(a0, 0))
+        cgErrAppendLit("'")
+        return -1
+    end
+    return vi
+end
+
+# arrPush(a, v): добавить v в конец (рост cap*2, старт с 4, копия + free).
+func cgEmitArrPush(c: int) -> int
+    var vi: int = cgArrVarArg(c)
+    if vi < 0
+        return 0
+    end
+    var esz: int = cgArrayElemStride(cgArrElemType(vi))
+    if esz != 8
+        cgErrSet("arrPush: unsupported element size (only 8-byte elements)")
+        return 0
+    end
+    var saved: int = cgRegsUsed
+    spillRegs()
+    cgRegsUsed = 0
+    # Значение вычисляем до загрузки указателя: вложенная модификация того же
+    # массива в выражении значения успевает примениться.
+    var rv: int = cgEmitExpr(cgCallArg(c, 1))
+    emit8(0x50 + rv)
+    freeReg(rv)
+    if cgViGlobal[vi] != 0
+        emitGlobalLeaReg(6, cgViOff[vi])
+    else
+        emitLeaRegFromBP(6, cgViOff[vi])
+    end
+    cgRegsUsed = cgRegsUsed | (1 << 6)
+    emit8(0x48)
+    emit8(0x8B)
+    emit8(0x3E)
+    cgRegsUsed = cgRegsUsed | (1 << 7)
+    cgRegsUsed = cgRegsUsed | 1
+    var lgrow: int = newLabel()
+    var lstore: int = newLabel()
+    var ldone: int = newLabel()
+    var lfresh: int = newLabel()
+    var lhave: int = newLabel()
+    var lok: int = newLabel()
+    var lnolen: int = newLabel()
+    var lcopied: int = newLabel()
+    emit8(0x48)
+    emit8(0x85)
+    emit8(0xFF)
+    emitJccRaw(0x84, lgrow)
+    emit8(0x48)
+    emit8(0x8B)
+    emit8(0x4F)
+    emit8(0xF8)
+    emit8(0x48)
+    emit8(0x8B)
+    emit8(0x47)
+    emit8(0xF0)
+    emit8(0x48)
+    emit8(0x39)
+    emit8(0xC1)
+    emitJccRaw(0x86, lgrow)
+    emitJmp(lstore)
+    emitLabel(lgrow)
+    emit8(0x48)
+    emit8(0x85)
+    emit8(0xFF)
+    emitJccRaw(0x84, lfresh)
+    emit8(0x48)
+    emit8(0x8B)
+    emit8(0x4F)
+    emit8(0xF8)
+    emit8(0x48)
+    emit8(0x85)
+    emit8(0xC9)
+    emitJccRaw(0x85, lhave)
+    emitLabel(lfresh)
+    emit8(0xB9)
+    emit32(4)
+    emitLabel(lhave)
+    emit8(0x48)
+    emit8(0xD1)
+    emit8(0xE1)
+    emit8(0x51)
+    emit8(0x48)
+    emit8(0x6B)
+    emit8(0xC9)
+    emit8(8)
+    emit8(0x48)
+    emit8(0x83)
+    emit8(0xC1)
+    emit8(16)
+    emit8(0x57)
+    cgEmitHeapAllocSeq()
+    emit8(0x48)
+    emit8(0x85)
+    emit8(0xC0)
+    emitJccRaw(0x85, lok)
+    cgEmitExit1()
+    emitLabel(lok)
+    emit8(0x48)
+    emit8(0x89)
+    emit8(0xC3)
+    emit8(0x5F)
+    emit8(0x59)
+    emit8(0x48)
+    emit8(0x89)
+    emit8(0x4B)
+    emit8(0xF8)
+    emit8(0x48)
+    emit8(0x89)
+    emit8(0x1E)
+    emit8(0x31)
+    emit8(0xC9)
+    emit8(0x48)
+    emit8(0x85)
+    emit8(0xFF)
+    emitJccRaw(0x84, lnolen)
+    emit8(0x48)
+    emit8(0x8B)
+    emit8(0x4F)
+    emit8(0xF0)
+    emitLabel(lnolen)
+    emit8(0x48)
+    emit8(0x89)
+    emit8(0x4B)
+    emit8(0xF0)
+    emit8(0x48)
+    emit8(0x85)
+    emit8(0xFF)
+    emitJccRaw(0x84, lcopied)
+    emit8(0x57)
+    emit8(0x48)
+    emit8(0x6B)
+    emit8(0xD1)
+    emit8(8)
+    emit8(0x48)
+    emit8(0x89)
+    emit8(0xFE)
+    emit8(0x48)
+    emit8(0x89)
+    emit8(0xDF)
+    emit8(0x48)
+    emit8(0x89)
+    emit8(0xD1)
+    emit8(0xFC)
+    emit8(0xF3)
+    emit8(0xA4)
+    emit8(0x5F)
+    emit8(0x48)
+    emit8(0x89)
+    emit8(0xF9)
+    cgEmitHeapFreeSeq()
+    emitLabel(lcopied)
+    emit8(0x48)
+    emit8(0x89)
+    emit8(0xDF)
+    emitJmp(lstore)
+    emitLabel(lstore)
+    emit8(0x5B)
+    emit8(0x48)
+    emit8(0x8B)
+    emit8(0x4F)
+    emit8(0xF0)
+    emit8(0x48)
+    emit8(0x89)
+    emit8(0x1C)
+    emit8(0xCF)
+    emit8(0x48)
+    emit8(0x83)
+    emit8(0xC1)
+    emit8(1)
+    emit8(0x48)
+    emit8(0x89)
+    emit8(0x4F)
+    emit8(0xF0)
+    emitLabel(ldone)
+    emit8(0x31)
+    emit8(0xC0)
+    return cgArrResultTail(saved)
+end
+
+# arrPop(a) -> T: снять последний элемент (пустой массив => exit(1)).
+func cgEmitArrPop(c: int) -> int
+    var vi: int = cgArrVarArg(c)
+    if vi < 0
+        return 0
+    end
+    var esz: int = cgArrayElemStride(cgArrElemType(vi))
+    if esz != 8
+        cgErrSet("arrPop: unsupported element size (only 8-byte elements)")
+        return 0
+    end
+    var saved: int = cgRegsUsed
+    spillRegs()
+    cgRegsUsed = 0
+    if cgViGlobal[vi] != 0
+        emitGlobalLeaReg(6, cgViOff[vi])
+    else
+        emitLeaRegFromBP(6, cgViOff[vi])
+    end
+    cgRegsUsed = cgRegsUsed | (1 << 6)
+    emit8(0x48)
+    emit8(0x8B)
+    emit8(0x3E)
+    cgRegsUsed = cgRegsUsed | (1 << 7)
+    var lok: int = newLabel()
+    var lok2: int = newLabel()
+    emit8(0x48)
+    emit8(0x85)
+    emit8(0xFF)
+    emitJccRaw(0x85, lok)
+    cgEmitExit1()
+    emitLabel(lok)
+    emit8(0x48)
+    emit8(0x8B)
+    emit8(0x4F)
+    emit8(0xF0)
+    emit8(0x48)
+    emit8(0x85)
+    emit8(0xC9)
+    emitJccRaw(0x85, lok2)
+    cgEmitExit1()
+    emitLabel(lok2)
+    emit8(0x48)
+    emit8(0xFF)
+    emit8(0xC9)
+    emit8(0x48)
+    emit8(0x89)
+    emit8(0x4F)
+    emit8(0xF0)
+    emit8(0x48)
+    emit8(0x8B)
+    emit8(0x04)
+    emit8(0xCF)
+    return cgArrResultTail(saved)
+end
+
+# arrFree(a): освободить блок и обнулить переменную.
+func cgEmitArrFree(c: int) -> int
+    var vi: int = cgArrVarArg(c)
+    if vi < 0
+        return 0
+    end
+    var saved: int = cgRegsUsed
+    spillRegs()
+    cgRegsUsed = 0
+    if cgViGlobal[vi] != 0
+        emitGlobalLeaReg(6, cgViOff[vi])
+    else
+        emitLeaRegFromBP(6, cgViOff[vi])
+    end
+    cgRegsUsed = cgRegsUsed | (1 << 6)
+    emit8(0x48)
+    emit8(0x8B)
+    emit8(0x3E)
+    cgRegsUsed = cgRegsUsed | (1 << 7)
+    emit8(0x48)
+    emit8(0xC7)
+    emit8(0x06)
+    emit32(0)
+    var lskip: int = newLabel()
+    emit8(0x48)
+    emit8(0x85)
+    emit8(0xFF)
+    emitJccRaw(0x84, lskip)
+    emit8(0x48)
+    emit8(0x89)
+    emit8(0xF9)
+    cgEmitHeapFreeSeq()
+    emitLabel(lskip)
+    emit8(0x31)
+    emit8(0xC0)
+    return cgArrResultTail(saved)
+end
+
+# mem_set/mem_copy/mem_cmp — инлайн-примитивы памяти (тот же контракт, что и
+# в 32-битных бэкендах): mem_set(ptr,val,n) -> n, mem_copy(dst,src,n) -> n,
+# mem_cmp(a,b,n) -> 0 (равно) / 1 (отличается). Результат кладётся в
+# cgLinResReg, признак обработки — 1.
+func cgTryMemPrimitives(c: int) -> int
+    var n: int = cgF(c, 0)
+    var argc: int = cgCallArgc(c)
+    if cgStrIs(n, "mem_set") == 1 && argc == 3
+        var msSaved: int = cgRegsUsed
+        spillRegs()
+        cgRegsUsed = 0
+        var msR: int = cgEmitExpr(cgCallArg(c, 0))
+        if msR < 0
+            msR = 0
+        end
+        if msR != 7
+            emitMovReg(7, msR)
+            freeReg(msR)
+        end
+        cgRegsUsed = cgRegsUsed | (1 << 7)
+        msR = cgEmitExpr(cgCallArg(c, 1))
+        if msR < 0
+            msR = 0
+        end
+        if msR != 0
+            emitMovReg(0, msR)
+            freeReg(msR)
+        end
+        cgRegsUsed = cgRegsUsed | (1 << 0)
+        msR = cgEmitExpr(cgCallArg(c, 2))
+        if msR < 0
+            msR = 0
+        end
+        if msR != 2
+            emitMovReg(2, msR)
+            freeReg(msR)
+        end
+        cgRegsUsed = cgRegsUsed | (1 << 2)
+        emit8(0x48)
+        emit8(0x89)
+        emit8(0xCA)
+        emit8(0xFC)
+        emit8(0xF3)
+        emit8(0xAA)
+        var msRes: int = allocReg()
+        if msRes < 0
+            msRes = 0
+        end
+        if msRes != 2
+            emitMovReg(msRes, 2)
+            freeReg(2)
+        end
+        cgRegsUsed = msSaved & ~(1 << msRes)
+        reloadRegs()
+        cgRegsUsed = msSaved | (1 << msRes)
+        cgLinResReg = msRes
+        return 1
+    end
+    if cgStrIs(n, "mem_copy") == 1 && argc == 3
+        var mcSaved: int = cgRegsUsed
+        spillRegs()
+        cgRegsUsed = 0
+        var mcR: int = cgEmitExpr(cgCallArg(c, 0))
+        if mcR < 0
+            mcR = 0
+        end
+        if mcR != 7
+            emitMovReg(7, mcR)
+            freeReg(mcR)
+        end
+        cgRegsUsed = cgRegsUsed | (1 << 7)
+        mcR = cgEmitExpr(cgCallArg(c, 1))
+        if mcR < 0
+            mcR = 0
+        end
+        if mcR != 6
+            emitMovReg(6, mcR)
+            freeReg(mcR)
+        end
+        cgRegsUsed = cgRegsUsed | (1 << 6)
+        mcR = cgEmitExpr(cgCallArg(c, 2))
+        if mcR < 0
+            mcR = 0
+        end
+        if mcR != 2
+            emitMovReg(2, mcR)
+            freeReg(mcR)
+        end
+        cgRegsUsed = cgRegsUsed | (1 << 2)
+        emit8(0x48)
+        emit8(0x89)
+        emit8(0xCA)
+        emit8(0xFC)
+        emit8(0xF3)
+        emit8(0xA4)
+        var mcRes: int = allocReg()
+        if mcRes < 0
+            mcRes = 0
+        end
+        if mcRes != 2
+            emitMovReg(mcRes, 2)
+            freeReg(2)
+        end
+        cgRegsUsed = mcSaved & ~(1 << mcRes)
+        reloadRegs()
+        cgRegsUsed = mcSaved | (1 << mcRes)
+        cgLinResReg = mcRes
+        return 1
+    end
+    if cgStrIs(n, "mem_cmp") == 1 && argc == 3
+        var mpSaved: int = cgRegsUsed
+        spillRegs()
+        cgRegsUsed = 0
+        var mpR: int = cgEmitExpr(cgCallArg(c, 0))
+        if mpR < 0
+            mpR = 0
+        end
+        if mpR != 7
+            emitMovReg(7, mpR)
+            freeReg(mpR)
+        end
+        cgRegsUsed = cgRegsUsed | (1 << 7)
+        mpR = cgEmitExpr(cgCallArg(c, 1))
+        if mpR < 0
+            mpR = 0
+        end
+        if mpR != 6
+            emitMovReg(6, mpR)
+            freeReg(mpR)
+        end
+        cgRegsUsed = cgRegsUsed | (1 << 6)
+        mpR = cgEmitExpr(cgCallArg(c, 2))
+        if mpR < 0
+            mpR = 0
+        end
+        if mpR != 1
+            emitMovReg(1, mpR)
+            freeReg(mpR)
+        end
+        cgRegsUsed = cgRegsUsed | (1 << 1)
+        emit8(0x31)
+        emit8(0xC0)
+        cgRegsUsed = cgRegsUsed | (1 << 0)
+        var mpDone: int = newLabel()
+        var mpDiff: int = newLabel()
+        var mpLoop: int = newLabel()
+        emit8(0x48)
+        emit8(0x85)
+        emit8(0xC9)
+        emitJccLit("==", mpDone)
+        emitLabel(mpLoop)
+        emit8(0x8A)
+        emit8(0x06)
+        emit8(0x38)
+        emit8(0x07)
+        emitJccLit("!=", mpDiff)
+        emit8(0x48)
+        emit8(0xFF)
+        emit8(0xC6)
+        emit8(0x48)
+        emit8(0xFF)
+        emit8(0xC7)
+        emit8(0x48)
+        emit8(0xFF)
+        emit8(0xC9)
+        emitJccLit("!=", mpLoop)
+        emitJmp(mpDone)
+        emitLabel(mpDiff)
+        emit8(0xB8)
+        emit32(1)
+        emitLabel(mpDone)
+        var mpRes: int = allocReg()
+        if mpRes < 0
+            mpRes = 0
+        end
+        if mpRes != 0
+            emitMovReg(mpRes, 0)
+            freeReg(0)
+        end
+        cgRegsUsed = mpSaved & ~(1 << mpRes)
+        reloadRegs()
+        cgRegsUsed = mpSaved | (1 << mpRes)
+        cgLinResReg = mpRes
+        return 1
+    end
+    return 0
+end
+
 func cgEmitCallBody(c: int) -> int
     var name: int = cgF(c, 0)
+    # mem_set/mem_copy/mem_cmp — общий инлайн (Linux-диспетчер ниже, но
+    # примитивы одинаковы для всех целей, как и tryMemPrimitives в C++).
+    if cgTryMemPrimitives(c) == 1
+        return cgLinResReg
+    end
     if cgStrIs(name, "ftoi") == 1 && cgCallArgc(c) == 1
         return cgEmitFtoiExpr(cgCallArg(c, 0))
     end
@@ -3565,102 +3965,7 @@ func cgEmitCallBody(c: int) -> int
             emitMovReg(1, ahSize)
             freeReg(ahSize)
         end
-        emit8(0x48)
-        emit8(0x83)
-        emit8(0xC1)
-        emit8(15)
-        emit8(0x48)
-        emit8(0x83)
-        emit8(0xE1)
-        emit8(0xF0)
-        emit8(0x48)
-        emit8(0x83)
-        emit8(0xC1)
-        emit8(16)
-        emit8(0x48)
-        emit8(0x89)
-        emit8(0xCB)
-        emit8(0x48)
-        emit8(0x8D)
-        emit8(0x05)
-        cgPushHeapFix(cgCodeLen, cgHeapAreaRVA)
-        emit32(0)
-        var ahBump: int = newLabel()
-        var ahFail: int = newLabel()
-        var ahDone: int = newLabel()
-        emit8(0x48)
-        emit8(0x8B)
-        emit8(0x15)
-        cgPushHeapFix(cgCodeLen, cgHeapFreeHeadRVA)
-        emit32(0)
-        emit8(0x48)
-        emit8(0x85)
-        emit8(0xD2)
-        emitJccRaw(0x84, ahBump)
-        emit8(0x48)
-        emit8(0x8B)
-        emit8(0x4A)
-        emit8(8)
-        emit8(0x48)
-        emit8(0x39)
-        emit8(0xD9)
-        emitJccRaw(0x82, ahBump)
-        emit8(0x48)
-        emit8(0x8B)
-        emit8(0x0A)
-        emit8(0x48)
-        emit8(0x89)
-        emit8(0x0D)
-        cgPushHeapFix(cgCodeLen, cgHeapFreeHeadRVA)
-        emit32(0)
-        emit8(0x31)
-        emit8(0xC9)
-        emit8(0x48)
-        emit8(0x89)
-        emit8(0x0A)
-        emit8(0x48)
-        emit8(0x8D)
-        emit8(0x42)
-        emit8(0x10)
-        emitJmp(ahDone)
-        emitLabel(ahBump)
-        emit8(0x48)
-        emit8(0x8B)
-        emit8(0x15)
-        cgPushHeapFix(cgCodeLen, cgHeapOffsetRVA)
-        emit32(0)
-        emit8(0x48)
-        emit8(0x89)
-        emit8(0xD1)
-        emit8(0x48)
-        emit8(0x01)
-        emit8(0xD9)
-        emit8(0x48)
-        emit8(0x81)
-        emit8(0xF9)
-        emit32(64 * 1024 * 1024)
-        emitJccRaw(0x87, ahFail)
-        emit8(0x48)
-        emit8(0x89)
-        emit8(0x0D)
-        cgPushHeapFix(cgCodeLen, cgHeapOffsetRVA)
-        emit32(0)
-        emit8(0x48)
-        emit8(0x89)
-        emit8(0x5C)
-        emit8(0x10)
-        emit8(8)
-        emit8(0x48)
-        emit8(0x8D)
-        emit8(0x44)
-        emit8(0x10)
-        emit8(16)
-        emitJmp(ahDone)
-        emitLabel(ahFail)
-        emit8(0x48)
-        emit8(0x31)
-        emit8(0xC0)
-        emitLabel(ahDone)
+        cgEmitHeapAllocSeq()
         freeReg(1)
         freeReg(2)
         freeReg(3)
@@ -3685,25 +3990,23 @@ func cgEmitCallBody(c: int) -> int
             freeReg(afR)
         end
         cgRegsUsed = 0
-        emit8(0x48)
-        emit8(0x8D)
-        emit8(0x41)
-        emit8(0xF0)
-        emit8(0x48)
-        emit8(0x8B)
-        emit8(0x15)
-        cgPushHeapFix(cgCodeLen, cgHeapFreeHeadRVA)
-        emit32(0)
-        emit8(0x48)
-        emit8(0x89)
-        emit8(0x10)
-        emit8(0x48)
-        emit8(0x89)
-        emit8(0x05)
-        cgPushHeapFix(cgCodeLen, cgHeapFreeHeadRVA)
-        emit32(0)
+        cgEmitHeapFreeSeq()
         emitMovRegImm(0, 0)
         return 0
+    end
+
+    # ---- динамические массивы `[]T` ----
+    if cgStrIs(name, "arrLen") == 1 && cgCallArgc(c) == 1 && cgKoDriver() == 0
+        return cgEmitArrLen(c)
+    end
+    if cgStrIs(name, "arrPush") == 1 && cgCallArgc(c) == 2 && cgKoDriver() == 0
+        return cgEmitArrPush(c)
+    end
+    if cgStrIs(name, "arrPop") == 1 && cgCallArgc(c) == 1 && cgKoDriver() == 0
+        return cgEmitArrPop(c)
+    end
+    if cgStrIs(name, "arrFree") == 1 && cgCallArgc(c) == 1 && cgKoDriver() == 0
+        return cgEmitArrFree(c)
     end
 
     # Inline builtins are tested before the extern/user/guard checks exactly
@@ -7032,8 +7335,11 @@ func cgEmitCallBody(c: int) -> int
         emit8(0x83)
         emit8(0xC2)
         emit8(32)
-        emitLoadQwordDisp8(0, 2, 0)
+        # Поколение поднимается ДО упаковки: handle несёт поколение живой
+        # записи, а свежий пул стартует с 0 — при упаковке старого значения
+        # первый handle был бы 0 (== "слота нет").
         emitIncQwordDisp8(2, 0)
+        emitLoadQwordDisp8(0, 2, 0)
         emit8(0x48)
         emit8(0xC1)
         emit8(0xE0)
@@ -7458,38 +7764,49 @@ func cgEmitCallBody(c: int) -> int
         # appType == Linux (см. ниже). tryJsCall (:5601) ещё не портирован.
         # Каждая отдаёт 0 и по схеме C++ уступает следующей.
         if cgIsLinux == 1
+            cgErrClear()
             if cgKoDriver() == 1 && cgTryKOCall(c) == 1
                 return cgLinResReg
             end
+            cgErrClear()
             if cgTryLinuxCall(c) == 1
                 return cgLinResReg
             end
+            cgErrClear()
             if cgTryLinuxGUICall(c) == 1
                 return cgLinResReg
             end
+            cgErrClear()
             if cgTryLinuxVulkanCall(c) == 1
                 return cgLinResReg
             end
+            cgErrClear()
             if cgTryLinuxNetCall(c) == 1
                 return cgLinResReg
             end
+            cgErrClear()
             if cgTryHttpDlCall(c) == 1
                 return cgLinResReg
             end
+            cgErrClear()
             if cgTryLinuxWLCall(c) == 1
                 return cgLinResReg
             end
+            cgErrClear()
             if cgTryShaderCall(c) == 1
                 return cgLinResReg
             end
+            cgErrClear()
             # звуковой синтез sound_gen/sound_mix (port codegen_sound.cpp, Linux)
             if cgTrySoundCall(c) == 1
                 return cgLinResReg
             end
+            cgErrClear()
             # T3: SIMD dot-product __vdot (генерирует opt.z oVdRun)
             if cgTryVdotCall(c) == 1
                 return cgLinResReg
             end
+            cgErrClear()
             # codegen.cpp:5593..5613 — tls/js/disasm живут ВНЕ блока
             # appType == Linux (там Console || GUI || Linux), но для .z
             # бэкенда условия сводятся к cgKoDriver(): архитектура у нас
@@ -7498,13 +7815,17 @@ func cgEmitCallBody(c: int) -> int
             if cgTryTlsCall(c) == 1
                 return cgLinResReg
             end
+            cgErrClear()
             if cgKoDriver() == 0 && cgTryJsCall(c) == 1
                 return cgLinResReg
             end
+            cgErrClear()
             if cgKoDriver() == 0 && cgTryDisasmCall(c) == 1
                 return cgLinResReg
             end
+            cgErrClear()
         end
+        cgErrClear()
         cgErrSet("call to a non-user function: backend builtin dispatch (codegen.cpp:5506) is not ported to codegen.z yet")
         var re: int = allocReg()
         if re < 0
@@ -7661,7 +7982,7 @@ func cgEmitCallBody(c: int) -> int
         else
             var bigK2: int = cgStructValueQwords(ai)
             if bigK2 >= 2
-                if cgTag(ai) == N_CALL
+                if cgTag(ai) == N_CALL && (bigK2 < 4 || cgRetBufNeeded == 0)
                     # Callee leaves the big struct value in rax:rdx:r10. Place
                     # each qword straight into its slot; do NOT round-trip
                     # through [rsp+0..0x17], which would clobber register args
@@ -8164,7 +8485,30 @@ func cgEmitStmt(s: int) -> int
         if val != 0
             # Large structs (>8 bytes) are returned in rax:rdx:r10 (k<=3 qwords)
             var bigK: int = cgStructValueQwords(val)
-            if bigK >= 2
+            if bigK >= 4 && cgRetBufNeeded != 0
+                # >24 B: copy into the hidden __retbuf global (codegen.cpp:
+                # 6562..6578). A call already left its result there.
+                if cgTag(val) == N_CALL
+                    cgEmitExpr(val)
+                else
+                    cgEmitStructAddrR10(val)
+                    emit8(0x4C)
+                    emit8(0x89)
+                    emit8(0xD6)
+                    emit8(0x48)
+                    emit8(0x8D)
+                    emit8(0x3D)
+                    cgPushGlobalFix(cgCodeLen, cgGlobalsRVA + cgRetBufOff)
+                    emit32(0)
+                    emit8(0x48)
+                    emit8(0xC7)
+                    emit8(0xC1)
+                    emit32(bigK * 8)
+                    emit8(0xF3)
+                    emit8(0xA4)
+                end
+                cgRegsUsed = 0
+            else if bigK >= 2
                 cgEmitStructRegs(val, bigK)
                 cgRegsUsed = 0
             else
@@ -8221,7 +8565,24 @@ func cgEmitStmt(s: int) -> int
                 freeXmmReg(vdx)
             else
                 var vdK: int = cgStructValueQwords(vdInit)
-                if vdK >= 2
+                if vdK >= 4
+                    # >24 B: memory-to-memory copy (codegen.cpp:6606..6617).
+                    cgEmitStructAddrR10(vdInit)
+                    emit8(0x4C)
+                    emit8(0x89)
+                    emit8(0xD6)
+                    emit8(0x48)
+                    emit8(0x8D)
+                    emit8(0xBD)
+                    emit32(vdOff)
+                    emit8(0x48)
+                    emit8(0xC7)
+                    emit8(0xC1)
+                    emit32(vdK * 8)
+                    emit8(0xF3)
+                    emit8(0xA4)
+                    cgRegsUsed = 0
+                else if vdK >= 2
                     # Locals live on the stack frame, so a big-struct init is a
                     # multi-qword copy of rax:rdx:r10 into [rbp+off .. off+3*8].
                     cgEmitStructRegs(vdInit, vdK)
@@ -8269,6 +8630,13 @@ func cgEmitStmt(s: int) -> int
                 end
             end
         end
+        # `[]T` без инициализатора — нулевой указатель (пустой массив).
+        # Глобалы лежат в .bss и уже нулевые, поэтому только локальные.
+        if vdInit == 0 && vdVi >= 0 && cgViGlobal[vdVi] == 0 && cgArrN(cgF(s, 8)) < 0
+            emitMovRegImm(0, 0)
+            emitStoreToBP64(vdOff)
+            freeReg(0)
+        end
         # Fresh class-typed locals get their runtime class id written into the
         # hidden `__classid` slot at offset 0, so virtual dispatch works even
         # for objects that are never initialized by field assignments.
@@ -8311,7 +8679,7 @@ func cgEmitStmt(s: int) -> int
                     tw = tw + 1
                 end
                 var iArr: int = cgViArr[iv]
-                if iArr == 0 && cgTIsPtr(et) != 0
+                if (iArr == 0 || iArr < 0) && cgTIsPtr(et) != 0
                     poke32(et + 8, 0)
                 end
                 var elementSize: int = cgArrayElemStride(et)
@@ -8345,7 +8713,7 @@ func cgEmitStmt(s: int) -> int
                 emit8(0xC2)
                 freeReg(0)
                 var elemIsFloat: int = 0
-                if cgTk(elemT) == TK_FLOAT && (iArr == 0 || cgTIsPtr(elemT) == 0)
+                if cgTk(elemT) == TK_FLOAT && (iArr <= 0 || cgTIsPtr(elemT) == 0)
                     elemIsFloat = 1
                 end
                 if elemIsFloat == 1
@@ -8377,6 +8745,43 @@ func cgEmitStmt(s: int) -> int
                     emit8(0x02 | ((xf & 7) << 3))
                     freeXmmReg(xf)
                 else
+                    # A >8B struct element must be copied whole (codegen.cpp:
+                    # 6707..6734); storing one qword truncates it.
+                    var elemStructBytes: int = 0
+                    if cgTIsPtr(et) == 0
+                        elemStructBytes = cgStructTypeSize(et)
+                    end
+                    if elemStructBytes > elementSize
+                        elemStructBytes = elementSize
+                    end
+                    if elemStructBytes > 8
+                        emit8(0x41)
+                        emit8(0x52)
+                        emit8(0x48)
+                        emit8(0x83)
+                        emit8(0xEC)
+                        emit8(0x08)
+                        cgEmitStructAddrR10(cgF(s, 4))
+                        emit8(0x4C)
+                        emit8(0x89)
+                        emit8(0xD6)
+                        emit8(0x48)
+                        emit8(0x83)
+                        emit8(0xC4)
+                        emit8(0x08)
+                        emit8(0x41)
+                        emit8(0x5A)
+                        emit8(0x4C)
+                        emit8(0x89)
+                        emit8(0xD7)
+                        emit8(0x48)
+                        emit8(0xC7)
+                        emit8(0xC1)
+                        emit32(elemStructBytes)
+                        emit8(0xF3)
+                        emit8(0xA4)
+                        cgRegsUsed = 0
+                    else
                     var guard: int = cgExprHasArrayAccess(cgF(s, 4))
                     if guard == 1
                         emit8(0x41)
@@ -8402,6 +8807,7 @@ func cgEmitStmt(s: int) -> int
                     emit8(0x89)
                     emit8(0x02)
                     freeReg(rr)
+                    end
                 end
             end
         else if asPl != 0
@@ -8442,6 +8848,40 @@ func cgEmitStmt(s: int) -> int
                         # spill the RHS qwords to [rsp+0..0x18] scratch, then
                         # recompute the dst address in r10 and copy down.
                         var bk: int = cgStructValueQwords(cgF(s, 4))
+                        var fieldQ: int = (cgStructTypeSize(fldT) + 7) / 8
+                        if fieldQ > bk
+                            bk = fieldQ
+                        end
+                        if bk >= 4
+                            # >24 B field: keep dst on the stack, compute src,
+                            # then rep movsb (codegen.cpp:6790..6810).
+                            emit8(0x41)
+                            emit8(0x52)
+                            emit8(0x48)
+                            emit8(0x83)
+                            emit8(0xEC)
+                            emit8(0x08)
+                            cgEmitStructAddrR10(cgF(s, 4))
+                            emit8(0x4C)
+                            emit8(0x89)
+                            emit8(0xD6)
+                            emit8(0x48)
+                            emit8(0x83)
+                            emit8(0xC4)
+                            emit8(0x08)
+                            emit8(0x41)
+                            emit8(0x5A)
+                            emit8(0x4C)
+                            emit8(0x89)
+                            emit8(0xD7)
+                            emit8(0x48)
+                            emit8(0xC7)
+                            emit8(0xC1)
+                            emit32(bk * 8)
+                            emit8(0xF3)
+                            emit8(0xA4)
+                            cgRegsUsed = 0
+                        else
                         if bk < 2
                             bk = 2
                         end
@@ -8474,6 +8914,7 @@ func cgEmitStmt(s: int) -> int
                             j = j + 1
                         end
                         cgRegsUsed = 0
+                        end
                     else
                         var gR: int = cgExprHasArrayAccess(cgF(s, 4))
                         if gR == 1
@@ -8551,7 +8992,33 @@ func cgEmitStmt(s: int) -> int
                 freeXmmReg(pf2)
             else
                 var pbk: int = cgStructValueQwords(cgF(s, 4))
-                if pbk >= 2
+                if pbk >= 4
+                    # >24 B: rax/rdx/r10 cannot hold the value; copy through
+                    # memory with rep movsb (codegen.cpp:6862..6890).
+                    cgEmitStructAddrR10(cgF(s, 4))
+                    emit8(0x4C)
+                    emit8(0x89)
+                    emit8(0xD6)
+                    if pgl != 0
+                        emit8(0x48)
+                        emit8(0x8D)
+                        emit8(0x3D)
+                        cgPushGlobalFix(cgCodeLen, cgGlobalsRVA + poff)
+                        emit32(0)
+                    else
+                        emit8(0x48)
+                        emit8(0x8D)
+                        emit8(0xBD)
+                        emit32(poff)
+                    end
+                    emit8(0x48)
+                    emit8(0xC7)
+                    emit8(0xC1)
+                    emit32(pbk * 8)
+                    emit8(0xF3)
+                    emit8(0xA4)
+                    cgRegsUsed = 0
+                else if pbk >= 2
                     cgEmitStructRegs(cgF(s, 4), pbk)
                     if pgl != 0
                         emit8(0x48)
@@ -9058,6 +9525,7 @@ func cgEmitFunction(fid: int) -> int
     cgSetupFunc(fid)
     cgRegsUsed = 0
     cgXmmUsed = 0
+    iaParkReset()
     cgFuncEndLabel = newLabel()
 
     var ps: int = cgF(fid, 1)
@@ -9117,65 +9585,35 @@ func cgEmitFunction(fid: int) -> int
             else
                 if cgSysvAbi != 0
                     if slot == 0
-                        emit8(0x48)
-                        emit8(0x89)
-                        emit8(0x7D)
-                        emit8(off)
+                        cgStoreGpToBP(0x48, 7, off)
                     end
                     if slot == 1
-                        emit8(0x48)
-                        emit8(0x89)
-                        emit8(0x75)
-                        emit8(off)
+                        cgStoreGpToBP(0x48, 6, off)
                     end
                     if slot == 2
-                        emit8(0x48)
-                        emit8(0x89)
-                        emit8(0x55)
-                        emit8(off)
+                        cgStoreGpToBP(0x48, 2, off)
                     end
                     if slot == 3
-                        emit8(0x48)
-                        emit8(0x89)
-                        emit8(0x4D)
-                        emit8(off)
+                        cgStoreGpToBP(0x48, 1, off)
                     end
                     if slot == 4
-                        emit8(0x4C)
-                        emit8(0x89)
-                        emit8(0x45)
-                        emit8(off)
+                        cgStoreGpToBP(0x4C, 0, off)
                     end
                     if slot == 5
-                        emit8(0x4C)
-                        emit8(0x89)
-                        emit8(0x4D)
-                        emit8(off)
+                        cgStoreGpToBP(0x4C, 1, off)
                     end
                 else
                     if slot == 0
-                        emit8(0x48)
-                        emit8(0x89)
-                        emit8(0x4D)
-                        emit8(off)
+                        cgStoreGpToBP(0x48, 1, off)
                     end
                     if slot == 1
-                        emit8(0x48)
-                        emit8(0x89)
-                        emit8(0x55)
-                        emit8(off)
+                        cgStoreGpToBP(0x48, 2, off)
                     end
                     if slot == 2
-                        emit8(0x4C)
-                        emit8(0x89)
-                        emit8(0x45)
-                        emit8(off)
+                        cgStoreGpToBP(0x4C, 0, off)
                     end
                     if slot == 3
-                        emit8(0x4C)
-                        emit8(0x89)
-                        emit8(0x4D)
-                        emit8(off)
+                        cgStoreGpToBP(0x4C, 1, off)
                     end
                 end
             end
@@ -9199,25 +9637,11 @@ func cgEmitFunction(fid: int) -> int
                     srcOff = 24 + (slot2 - 6) * 8
                 end
                 if isFl == 1
-                    emit8(0xF3)
-                    emit8(0x0F)
-                    emit8(0x10)
-                    emit8(0x45)
-                    emit8(srcOff)
-                    emit8(0xF3)
-                    emit8(0x0F)
-                    emit8(0x11)
-                    emit8(0x45)
-                    emit8(off2)
+                    emitFloatLoadFromBP(0, srcOff)
+                    emitFloatStoreToBP(0, off2)
                 else
-                    emit8(0x48)
-                    emit8(0x8B)
-                    emit8(0x45)
-                    emit8(srcOff)
-                    emit8(0x48)
-                    emit8(0x89)
-                    emit8(0x45)
-                    emit8(off2)
+                    emitLoadRegFromBP64(0, srcOff)
+                    emitStoreRegToBP64(0, off2)
                 end
             end
             j = j + 1
@@ -10000,6 +10424,157 @@ func cgLinMemWrite(c: int, sizeBytes: int) -> int
     return 1
 end
 
+# ---- file* builtins: raw Linux syscalls ----
+# Портировано из codegen_builtins_linux.cpp (тот же набор имён и та же
+# семантика, что и в Android-бэкенде): file_open возвращает дескриптор,
+# file_read/file_write — (fd, buf, len) и количество байт, file_close — 0.
+# В Zenith нет libc, поэтому только сырые syscalls.
+#   file_open(path, flags)        -> fd   (open(path, flags, 0666))
+#   file_read(fd, buf, len)        -> bytes read
+#   file_write(fd, buf, len)       -> bytes written
+#   file_pread(fd, buf, len, off)  -> bytes read at off
+#   file_pwrite(fd, buf, len, off) -> bytes written at off
+#   file_close(fd)                 -> 0
+#   file_size(fd)                  -> size in bytes
+#   file_lseek(fd, off, whence)    -> new offset
+#   file_fsync(fd)                 -> 0
+#   file_truncate(fd, len)         -> 0
+#   file_unlink(path)              -> 0
+#   file_rename(old, new)          -> 0
+#   file_mkdir(path, mode)         -> 0
+# flags — сырые значения Linux O_* (O_RDONLY=0, O_WRONLY=1, O_RDWR=2,
+# O_CREAT=64, O_TRUNC=512, O_APPEND=1024). Отрицательный результат = -errno.
+
+# Оценивает аргументы слева направо и держит их на стеке; syscall хочет
+# rdi/rsi/rdx, а стек отдаёт их в обратном порядке.
+func cgLinFileArgs(c: int, argc: int)
+    var faI: int = 0
+    while faI < argc
+        var faR: int = cgEmitExpr(cgCallArg(c, faI))
+        if faR != 0
+            emitMovReg(0, faR)
+            freeReg(faR)
+        else
+            freeReg(0)
+        end
+        emit8(0x50)
+        faI = faI + 1
+    end
+end
+
+func cgLinFileSyscall(c: int, nr: int, argc: int) -> int
+    var fssSaved: int = cgRegsUsed
+    spillRegs()
+    cgRegsUsed = 0
+    cgLinFileArgs(c, argc)
+    if argc >= 3
+        emit8(0x5A)
+    end
+    if argc >= 2
+        emit8(0x5E)
+    end
+    if argc >= 1
+        emit8(0x5F)
+    end
+    emit8(0xB8)
+    emit32(nr)
+    emit8(0x0F)
+    emit8(0x05)
+    cgRegsUsed = fssSaved & ~1
+    reloadRegs()
+    cgRegsUsed = fssSaved | 1
+    cgLinResReg = 0
+    return 1
+end
+
+# Тот же syscall, но четвёртый аргумент идёт в r10 (pread64/pwrite64).
+func cgLinFileSyscall4(c: int, nr: int) -> int
+    var fs4Saved: int = cgRegsUsed
+    spillRegs()
+    cgRegsUsed = 0
+    cgLinFileArgs(c, 4)
+    emit8(0x41)
+    emit8(0x5A)                  # pop r10 (arg3)
+    emit8(0x5A)                  # pop rdx (arg2)
+    emit8(0x5E)                  # pop rsi (arg1)
+    emit8(0x5F)                  # pop rdi (arg0)
+    emit8(0xB8)
+    emit32(nr)
+    emit8(0x0F)
+    emit8(0x05)
+    cgRegsUsed = fs4Saved & ~1
+    reloadRegs()
+    cgRegsUsed = fs4Saved | 1
+    cgLinResReg = 0
+    return 1
+end
+
+# open(path, flags, mode): rdi = path, rsi = flags, rdx = mode.
+func cgLinFileOpen(c: int) -> int
+    var foSaved: int = cgRegsUsed
+    spillRegs()
+    cgRegsUsed = 0
+    cgLinFileArgs(c, 2)          # push path, push flags
+    emit8(0x5E)                  # pop rsi (flags)
+    emit8(0x5F)                  # pop rdi (path)
+    emit8(0x48)
+    emit8(0xC7)
+    emit8(0xC2)
+    emit32(438)                  # mov rdx, 0666
+    emit8(0xB8)
+    emit32(2)                    # SYS_open
+    emit8(0x0F)
+    emit8(0x05)
+    cgRegsUsed = foSaved & ~1
+    reloadRegs()
+    cgRegsUsed = foSaved | 1
+    cgLinResReg = 0
+    return 1
+end
+
+# file_size(fd): fstat(fd, &stat) и st_size из смещения 48.
+func cgLinFileSize(c: int) -> int
+    var fszSaved: int = cgRegsUsed
+    spillRegs()
+    cgRegsUsed = 0
+    var fszFd: int = cgEmitExpr(cgCallArg(c, 0))
+    if fszFd != 0
+        emitMovReg(0, fszFd)
+        freeReg(fszFd)
+    else
+        freeReg(0)
+    end
+    # 160 не влезает в знаковый imm8 (0xA0 означал бы -96), поэтому imm32.
+    emit8(0x48)
+    emit8(0x81)
+    emit8(0xEC)
+    emit32(160)                  # sub rsp, 160 (struct stat)
+    emit8(0x48)
+    emit8(0x89)
+    emit8(0xC7)                  # mov rdi, rax (fd)
+    emit8(0x48)
+    emit8(0x89)
+    emit8(0xE6)                  # mov rsi, rsp (statbuf)
+    emit8(0xB8)
+    emit32(5)                    # SYS_fstat
+    emit8(0x0F)
+    emit8(0x05)
+    emit8(0x48)
+    emit8(0x8B)
+    emit8(0x44)
+    emit8(0x24)
+    emit8(0x30)                  # mov rax, [rsp+48] (st_size)
+    emit8(0x48)
+    emit8(0x81)
+    emit8(0xC4)
+    emit32(160)                  # add rsp, 160
+    cgRegsUsed = fszSaved & ~1
+    reloadRegs()
+    cgRegsUsed = fszSaved | 1
+    cgLinResReg = 0
+    return 1
+end
+
 func cgTryLinuxCall(c: int) -> int
     var n: int = cgF(c, 0)
     var argc: int = cgCallArgc(c)
@@ -10556,7 +11131,7 @@ func cgTryLinuxCall(c: int) -> int
         emit8(0x48)
         emit8(0x81)
         emit8(0xF9)
-        emit32(64 * 1024 * 1024)
+        emit32(512 * 1024 * 1024)
         emitJccRaw(0x87, mpFail)
         emit8(0x48)
         emit8(0x89)
@@ -10662,6 +11237,47 @@ func cgTryLinuxCall(c: int) -> int
     end
     if cgStrIs(n, "memQw") == 1 && argc == 3
         return cgLinMemWrite(c, 8)
+    end
+
+    # ---- file* builtins (сырые syscalls) ----
+    if cgStrIs(n, "file_read") == 1 && argc == 3
+        return cgLinFileSyscall(c, 0, 3)
+    end
+    if cgStrIs(n, "file_write") == 1 && argc == 3
+        return cgLinFileSyscall(c, 1, 3)
+    end
+    if cgStrIs(n, "file_close") == 1 && argc == 1
+        return cgLinFileSyscall(c, 3, 1)
+    end
+    if cgStrIs(n, "file_lseek") == 1 && argc == 3
+        return cgLinFileSyscall(c, 8, 3)
+    end
+    if cgStrIs(n, "file_fsync") == 1 && argc == 1
+        return cgLinFileSyscall(c, 74, 1)
+    end
+    if cgStrIs(n, "file_truncate") == 1 && argc == 2
+        return cgLinFileSyscall(c, 77, 2)
+    end
+    if cgStrIs(n, "file_unlink") == 1 && argc == 1
+        return cgLinFileSyscall(c, 87, 1)
+    end
+    if cgStrIs(n, "file_rename") == 1 && argc == 2
+        return cgLinFileSyscall(c, 82, 2)
+    end
+    if cgStrIs(n, "file_mkdir") == 1 && argc == 2
+        return cgLinFileSyscall(c, 83, 2)
+    end
+    if cgStrIs(n, "file_pread") == 1 && argc == 4
+        return cgLinFileSyscall4(c, 17)
+    end
+    if cgStrIs(n, "file_pwrite") == 1 && argc == 4
+        return cgLinFileSyscall4(c, 18)
+    end
+    if cgStrIs(n, "file_open") == 1 && argc == 2
+        return cgLinFileOpen(c)
+    end
+    if cgStrIs(n, "file_size") == 1 && argc == 1
+        return cgLinFileSize(c)
     end
 
     return 0
@@ -15344,8 +15960,8 @@ func cgTryLinuxWLWindowCall(c: int) -> int
         # shl eax, 2 (stride = w*4)
         cgWwOutReg32(24, 0)
         # stride
-        cgWwOut32(28, 0x34325241)
-        # ARGB8888 ("AR24")
+        cgWwOut32(28, 0)
+        # WL_SHM_FORMAT_ARGB8888 (enum value 0, not the "AR24" fourcc)
         cgWwWriteOutCheck(32, noFd)
 
         # ---- first present: attach + damage_buffer + commit (52B) ----
@@ -15582,7 +16198,16 @@ func cgTryLinuxWLWindowCall(c: int) -> int
 
     # ---- wl_process() -> 0 (close) | 1 (keep going) ----
     if cgStrIs(name, "wl_process") == 1
-        var noData: int = newLabel()
+        var keepGoing: int = newLabel()
+        var gone: int = newLabel()
+        # close мог быть уже прочитан в wl_create_window (wait configure) —
+        # тогда wlClosedRVA=1, и ждать нового события не нужно.
+        cgVkLeaRip(0, cgWlClosedRVA)
+        emit8(0x83)
+        emit8(0x38)
+        emit8(0x00)
+        # cmp dword [rax], 0
+        emitJccLit("!=", gone)
         cgVkLeaRip(2, cgWlFdRVA)
         emit8(0x8B)
         emit8(0x3A)
@@ -15590,8 +16215,8 @@ func cgTryLinuxWLWindowCall(c: int) -> int
         emit8(0x85)
         emit8(0xFF)
         # test edi, edi
-        emitJccLit("<=", noData)
-        # not connected -> keep looping
+        emitJccLit("<=", gone)
+        # no display -> closed
         cgVkLeaRip(6, cgWlInRVA)
         # rsi = &inbuf
         emit8(0x48)
@@ -15603,13 +16228,23 @@ func cgTryLinuxWLWindowCall(c: int) -> int
         emit8(0xBA)
         emit32(0x40)
         # r10d = MSG_DONTWAIT
+        emit8(0x45)
+        emit8(0x31)
+        emit8(0xC0)
+        # xor r8d, r8d (src_addr = NULL)
+        emit8(0x45)
+        emit8(0x31)
+        emit8(0xC9)
+        # xor r9d, r9d (addrlen = NULL)
         cgNetSvc(45)
         # recv(fd, inbuf, 4096, DONTWAIT)
         emit8(0x48)
         emit8(0x85)
         emit8(0xC0)
-        emitJccLit("<=", noData)
-        # nothing pending / EOF
+        emitJccLit("<", keepGoing)
+        # EAGAIN/EINTR -> nothing yet
+        emitJccLit("==", gone)
+        # EOF -> connection gone
         emit8(0x89)
         emit8(0xC3)
         # mov ebx, eax (n)
@@ -15628,7 +16263,7 @@ func cgTryLinuxWLWindowCall(c: int) -> int
         emit8(0x39)
         emit8(0xD9)
         # cmp r9, rbx
-        emitJccLit(">=", noData)
+        emitJccLit(">=", keepGoing)
         # batch consumed
         cgWwLeaEvent()
         # rcx = &inbuf[r9]
@@ -15653,15 +16288,8 @@ func cgTryLinuxWLWindowCall(c: int) -> int
         emit8(0x01)
         emitJccLit("!=", skipEvent)
         # close = op 1
-        cgVkLeaRip(0, cgWlClosedRVA)
-        emit8(0xC7)
-        emit8(0x00)
-        emit32(1)
-        # closed = 1
-        emit8(0x31)
-        emit8(0xC0)
-        # xor eax, eax (return 0)
-        cgWlLeave(wlExit)
+        emitJmp(gone)
+        # title-bar X / Alt+F4
 
         emitLabel(chkPing)
         emit8(0x83)
@@ -15702,10 +16330,21 @@ func cgTryLinuxWLWindowCall(c: int) -> int
         # add r9, rax
         emitJmp(pxLoop)
 
-        emitLabel(noData)
+        emitLabel(keepGoing)
         emit8(0xB8)
         emit32(1)
         # rax = 1 (keep going)
+        cgWlLeave(wlExit)
+
+        emitLabel(gone)
+        cgVkLeaRip(0, cgWlClosedRVA)
+        emit8(0xC7)
+        emit8(0x00)
+        emit32(1)
+        # closed = 1
+        emit8(0x31)
+        emit8(0xC0)
+        # xor eax, eax (return 0)
         cgWlLeave(wlExit)
 
     end

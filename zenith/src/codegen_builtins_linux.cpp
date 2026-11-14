@@ -24,6 +24,13 @@ bool Codegen::tryLinuxGUICall(CallExpr* call, int& resultReg) {
 
 bool Codegen::tryLinuxCall(CallExpr* call, int& resultReg) {
     const std::string& n = call->name;
+    // mem_set/mem_copy/mem_cmp — те же инлайн-примитивы, что и в общем
+    // tryBuiltinCall (codegen_builtins.cpp): Linux-диспетчер идёт первым.
+    {
+        int memResult;
+        if (tryMemPrimitives(call, memResult)) { resultReg = memResult; return true; }
+    }
+
 
     // ---- print(...) / println(s): write(1, value) + newline ----
     // Overloaded like the Windows/IR path: print("s") / print(int) /
@@ -371,7 +378,7 @@ bool Codegen::tryLinuxCall(CallExpr* call, int& resultReg) {
             heapFixups.push_back({code.size(), heapOffsetRVA}); emit32(0); // rdx = offset
             emit8(0x48); emit8(0x89); emit8(0xD1);   // mov rcx, rdx
             emit8(0x48); emit8(0x01); emit8(0xD9);   // add rcx, rbx (newOffset)
-            emit8(0x48); emit8(0x81); emit8(0xF9); emit32(64 * 1024 * 1024);
+            emit8(0x48); emit8(0x81); emit8(0xF9); emit32(512 * 1024 * 1024);
             emit8(0x0F); emit8(0x87);
             jmpFixups.push_back({code.size(), mpFail}); emit32(0);
             emit8(0x48); emit8(0x89); emit8(0x0D);
@@ -477,6 +484,123 @@ bool Codegen::tryLinuxCall(CallExpr* call, int& resultReg) {
         };
         if (n == "memByteW" && call->args.size() == 3) return memWrite(1);
         if (n == "memQw"    && call->args.size() == 3) return memWrite(8);
+
+    // ---- file* builtins: raw Linux syscalls -------------------------------
+    // The same names the Android backend lowers (src/irgen.cpp), so one
+    // program behaves identically on both:
+    //   file_open(path, flags)        -> fd   (open(path, flags, 0666))
+    //   file_read(fd, buf, len)        -> bytes read
+    //   file_write(fd, buf, len)       -> bytes written
+    //   file_pread(fd, buf, len, off)  -> bytes read at off
+    //   file_pwrite(fd, buf, len, off) -> bytes written at off
+    //   file_close(fd)                 -> 0
+    //   file_size(fd)                  -> size in bytes
+    //   file_lseek(fd, off, whence)    -> new offset
+    //   file_fsync(fd)                 -> 0
+    //   file_truncate(fd, len)         -> 0
+    //   file_unlink(path)              -> 0
+    //   file_rename(old, new)          -> 0
+    //   file_mkdir(path, mode)         -> 0
+    // `flags` are the raw Linux O_* values (O_RDONLY=0, O_WRONLY=1, O_RDWR=2,
+    // O_CREAT=64, O_TRUNC=512, O_APPEND=1024), the same convention as on
+    // Android. A negative result means -errno (the kernel's raw code).
+    {
+        // Evaluates the first `argc` arguments left to right and keeps them on
+        // the stack; the syscall wants rdi/rsi/rdx, the stack hands them over
+        // in reverse order. The arguments are all evaluated BEFORE any of them
+        // is moved into a syscall register — emitExpr() may use any register,
+        // including rdi/rsi/rdx.
+        auto pushArgs = [&](int argc) {
+            for (int i = 0; i < argc; i++) {
+                int r = emitExpr(call->args[i].get());
+                if (r != 0) { emitMovReg(0, r); freeReg(r); } else freeReg(0);
+                emit8(0x50);                       // push rax
+            }
+        };
+        // Pop the pushed arguments into the syscall registers (reverse order).
+        auto popArgs = [&](int argc) {
+            if (argc >= 3) emit8(0x5A);           // pop rdx  (arg2)
+            if (argc >= 2) emit8(0x5E);           // pop rsi  (arg1)
+            if (argc >= 1) emit8(0x5F);           // pop rdi  (arg0)
+        };
+        // The syscall clobbers rax (the result) and rcx/r11, so every live
+        // register is spilled before it and reloaded from the frame after.
+        auto finish = [&](int saved) {
+            regsUsed = (uint8_t)(saved & ~1);
+            reloadRegs();
+            regsUsed = (uint8_t)(saved | 1);
+            resultReg = 0;
+        };
+        auto fileSyscall = [&](int nr, int argc) -> bool {
+            int saved = regsUsed;
+            spillRegs();
+            regsUsed = 0;
+            pushArgs(argc);
+            popArgs(argc);
+            emit8(0xB8); emit32((uint32_t)nr);     // mov eax, nr
+            emit8(0x0F); emit8(0x05);              // syscall
+            finish(saved);
+            return true;
+        };
+        // Same, but the fourth argument goes into r10 (pread64/pwrite64).
+        auto fileSyscall4 = [&](int nr) -> bool {
+            int saved = regsUsed;
+            spillRegs();
+            regsUsed = 0;
+            pushArgs(4);
+            emit8(0x41); emit8(0x5A);             // pop r10 (arg3)
+            popArgs(3);
+            emit8(0xB8); emit32((uint32_t)nr);     // mov eax, nr
+            emit8(0x0F); emit8(0x05);              // syscall
+            finish(saved);
+            return true;
+        };
+
+        if (n == "file_read"    && call->args.size() == 3) return fileSyscall(0, 3);   // read
+        if (n == "file_write"   && call->args.size() == 3) return fileSyscall(1, 3);   // write
+        if (n == "file_close"   && call->args.size() == 1) return fileSyscall(3, 1);   // close
+        if (n == "file_lseek"   && call->args.size() == 3) return fileSyscall(8, 3);   // lseek
+        if (n == "file_fsync"   && call->args.size() == 1) return fileSyscall(74, 1);  // fsync
+        if (n == "file_truncate"&& call->args.size() == 2) return fileSyscall(77, 2);  // ftruncate
+        if (n == "file_unlink"  && call->args.size() == 1) return fileSyscall(87, 1);  // unlink
+        if (n == "file_rename"  && call->args.size() == 2) return fileSyscall(82, 2);  // rename
+        if (n == "file_mkdir"   && call->args.size() == 2) return fileSyscall(83, 2);  // mkdir
+        if (n == "file_pread"   && call->args.size() == 4) return fileSyscall4(17);    // pread64
+        if (n == "file_pwrite"  && call->args.size() == 4) return fileSyscall4(18);    // pwrite64
+
+        if (n == "file_open" && call->args.size() == 2) {
+            // open(path, flags, mode): rdi = path, rsi = flags, rdx = mode.
+            int saved = regsUsed;
+            spillRegs();
+            regsUsed = 0;
+            pushArgs(2);                          // push path, push flags
+            emit8(0x5E);                          // pop rsi (flags)
+            emit8(0x5F);                          // pop rdi (path)
+            emit8(0x48); emit8(0xC7); emit8(0xC2); emit32(0666);  // mov rdx, 0666
+            emit8(0xB8); emit32(2);               // mov eax, SYS_open
+            emit8(0x0F); emit8(0x05);            // syscall
+            finish(saved);
+            return true;
+        }
+        if (n == "file_size" && call->args.size() == 1) {
+            int saved = regsUsed;
+            spillRegs();
+            regsUsed = 0;
+            int rf = emitExpr(call->args[0].get());
+            if (rf != 0) { emitMovReg(0, rf); freeReg(rf); } else freeReg(0);
+            // 160 does not fit into the sign-extended imm8 of `sub rsp, imm8`
+            // (0xA0 would mean -96), so the imm32 form is required here.
+            emit8(0x48); emit8(0x81); emit8(0xEC); emit32(160);    // sub rsp, 160 (struct stat)
+            emit8(0x48); emit8(0x89); emit8(0xC7);                 // mov rdi, rax (fd)
+            emit8(0x48); emit8(0x89); emit8(0xE6);                 // mov rsi, rsp (statbuf)
+            emit8(0xB8); emit32(5);                  // mov eax, SYS_fstat
+            emit8(0x0F); emit8(0x05);               // syscall
+            emit8(0x48); emit8(0x8B); emit8(0x44); emit8(0x24); emit8(0x30); // mov rax, [rsp+48] (st_size)
+            emit8(0x48); emit8(0x81); emit8(0xC4); emit32(160);    // add rsp, 160
+            finish(saved);
+            return true;
+        }
+    }
     return false;
 }
 

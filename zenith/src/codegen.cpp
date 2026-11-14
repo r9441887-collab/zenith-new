@@ -16,8 +16,8 @@
 // rsp(4)/rbp(5) are excluded; rsi/rdi are volatile on Win64 so the frame
 // does not need to save/restore them. The call ABI uses rcx/rdx/r8/r9
 // exclusively, so rsi/rdi never collide with argument passing.
-static const int kAllocPool[] = { 0, 1, 2, 3, 6, 7 };
-static const int kNumAllocRegs = (int)(sizeof(kAllocPool) / sizeof(kAllocPool[0]));
+static std::vector<int> kAllocPool = { 0, 1, 2, 3, 6, 7 };
+static const int kNumAllocRegs = (int)kAllocPool.size();
 
 // Forward-declare Windows API to avoid windows.h conflicts with custom PE structs
 #ifdef _WIN32
@@ -216,10 +216,15 @@ void Codegen::emitMovReg(int dst, int src) {
     if (dst == src) return;
     if (wordSize == 32) {
         // 32-bit mode: use 32-bit registers (eax, ecx, edx, ebx) without REX
-        emit8(0x8B); emit8((uint8_t)(0xC0 + dst * 8 + src));  // mov dst, src
+        emit8(0x8B); emit8((uint8_t)(0xC0 + (dst & 7) * 8 + (src & 7)));  // mov dst, src
     } else {
-        // 64-bit mode: use 64-bit registers with REX.W
-        emit8(0x48); emit8(0x8B); emit8((uint8_t)(0xC0 + dst * 8 + src));  // mov dst, src
+        // 64-bit mode: REX.W, plus REX.R for dst >= 8 (r8-r15) and REX.B for
+        // src >= 8. The modRM fields only carry the low 3 bits of each index.
+        uint8_t rex = 0x48;
+        if (dst >= 8) rex = (uint8_t)(rex | 0x4);  // REX.R -> reg field
+        if (src >= 8) rex = (uint8_t)(rex | 0x1);  // REX.B -> r/m field
+        emit8(rex); emit8(0x8B);
+        emit8((uint8_t)(0xC0 + (dst & 7) * 8 + (src & 7)));  // mov dst, src
     }
 }
 
@@ -1091,9 +1096,34 @@ void Codegen::emitSubD(int r, int32_t d) {          // [48] 83 /5 ib | [48] 81 /
         emit8((uint8_t)((d >> 16) & 255)); emit8((uint8_t)((d >> 24) & 255));
     }
 }
-void Codegen::emitAddImmW(int r, int v) {           // [48] 83 /0 ib
+void Codegen::emitAddImmW(int r, int v) {           // [48] 83 /0 ib | [48] 81 /0 id
+    if (v <= 127 && v >= -128) {
+        if (wordSize != 32) emit8(0x48);
+        emit8(0x83); emit8((uint8_t)(0xC0 | (r & 7))); emit8((uint8_t)v);
+    } else {
+        if (wordSize != 32) emit8(0x48);
+        emit8(0x81); emit8((uint8_t)(0xC0 | (r & 7)));
+        emit8((uint8_t)(v & 255)); emit8((uint8_t)((v >> 8) & 255));
+        emit8((uint8_t)((v >> 16) & 255)); emit8((uint8_t)((v >> 24) & 255));
+    }
+}
+void Codegen::emitOrImm(int r, int32_t imm) {       // [48] 81 /5 id
     if (wordSize != 32) emit8(0x48);
-    emit8(0x83); emit8((uint8_t)(0xC0 | (r & 7))); emit8((uint8_t)v);
+    emit8(0x81); emit8((uint8_t)(0xC8 | (r & 7)));
+    emit8((uint8_t)(imm & 255)); emit8((uint8_t)((imm >> 8) & 255));
+    emit8((uint8_t)((imm >> 16) & 255)); emit8((uint8_t)((imm >> 24) & 255));
+}
+void Codegen::emitXorImm(int r, int32_t imm) {      // [48] 81 /6 id
+    if (wordSize != 32) emit8(0x48);
+    emit8(0x81); emit8((uint8_t)(0xF0 | (r & 7)));
+    emit8((uint8_t)(imm & 255)); emit8((uint8_t)((imm >> 8) & 255));
+    emit8((uint8_t)((imm >> 16) & 255)); emit8((uint8_t)((imm >> 24) & 255));
+}
+void Codegen::emitImulImm(int r, int32_t imm) {     // [48] 69 /r id
+    if (wordSize != 32) emit8(0x48);
+    emit8(0x69); emit8((uint8_t)(0xC0 | ((r & 7) << 3) | (r & 7)));
+    emit8((uint8_t)(imm & 255)); emit8((uint8_t)((imm >> 8) & 255));
+    emit8((uint8_t)((imm >> 16) & 255)); emit8((uint8_t)((imm >> 24) & 255));
 }
 void Codegen::emitNegR(int r) {                     // [48] F7 /3
     if (wordSize != 32) emit8(0x48);
@@ -1390,7 +1420,11 @@ Type Codegen::exprType(Expr* e) {
         // pointer yields the pointee.
         if (auto vid = dynamic_cast<IdentExpr*>(a->array.get())) {
             auto vi = getVarInfo(vid->name);
-            if (vi && vi->arraySize > 0) return vi->type;
+            if (vi && vi->arraySize == -1) {
+            // Dynamic array: auto-allocate via pointer (simplified)
+            return vi->type; // treat as pointer access, user manages grow
+        }
+        if (vi && vi->arraySize > 0) return vi->type;
         }
         Type t = exprType(a->array.get());
         if (t.isPtr) t.isPtr = false;
@@ -2669,6 +2703,20 @@ int Codegen::emitBinaryExpr(BinaryExpr* bin, bool isFloat) {
         }
         emitMovReg(tempReg, leftReg);
         freeReg(leftReg);
+        // Литерал-правый: immediate-формы БЕЗ вычисления правого операнда
+        // (зеркало .z: нет мёртвого mov eax,imm и push/pop-спилла KeepAlive;
+        //  +/- не входят — там ptrStride-масштаб правого).
+        if (auto* nrC = dynamic_cast<NumberExpr*>(bin->right.get())) {
+            int64_t lv = nrC->value;
+            if (bin->op == "<<") { emitShlImm(tempReg, (int)(lv & 63)); return tempReg; }
+            if (bin->op == ">>") { emitShrImm(tempReg, (int)(lv & 63)); return tempReg; }
+            if (lv >= INT32_MIN && lv <= INT32_MAX) {
+                if (bin->op == "*") { emitImulImm(tempReg, (int32_t)lv); return tempReg; }
+                if (bin->op == "&") { emitAndImm(tempReg, (int32_t)lv); return tempReg; }
+                if (bin->op == "|") { emitOrImm(tempReg, (int32_t)lv); return tempReg; }
+                if (bin->op == "^") { emitXorImm(tempReg, (int32_t)lv); return tempReg; }
+            }
+        }
         // A call inside the right operand would clobber tempReg, so keep it alive
         // on the stack across the evaluation.
         int rightReg = emitExprKeepAlive(bin->right.get(), tempReg);
@@ -2837,14 +2885,6 @@ int Codegen::emitBinaryExpr(BinaryExpr* bin, bool isFloat) {
             return tempReg;
         } else if (bin->op == "<<" || bin->op == ">>") {
             // value in tempReg, count in rightReg; count must be in CL.
-            if (auto* nrS2 = dynamic_cast<NumberExpr*>(bin->right.get())) {
-                // литерал-счётчик -> immediate-форма (зеркало .z shiftB)
-                int shvB = (int)(nrS2->value & 63);
-                if (bin->op == "<<") emitShlImm(tempReg, shvB);
-                else emitShrImm(tempReg, shvB);
-                if (rightReg != 0) freeReg(rightReg);
-                return tempReg;
-            }
             bool saveRcx = (regsUsed & 2) != 0 && rightReg != 1;
             if (tempReg == 1 && rightReg != 1) {
                 // value occupies rcx; move it out before the count is loaded into CL
@@ -3302,7 +3342,7 @@ if (auto arr = dynamic_cast<ArrayAccessExpr*>(expr)) {
             heapFixups.push_back({code.size(), heapOffsetRVA}); emit32(0);
             emit8(0x48); emit8(0x89); emit8(0xD1);  // mov rcx, rdx
             emit8(0x48); emit8(0x01); emit8(0xD9);  // add rcx, rbx
-            emit8(0x48); emit8(0x81); emit8(0xF9); emit32(64 * 1024 * 1024);
+            emit8(0x48); emit8(0x81); emit8(0xF9); emit32(512 * 1024 * 1024);
             emit8(0x0F); emit8(0x87);
             jmpFixups.push_back({code.size(), failLabel}); emit32(0);
             emit8(0x48); emit8(0x89); emit8(0x0D);
@@ -3349,7 +3389,7 @@ if (auto arr = dynamic_cast<ArrayAccessExpr*>(expr)) {
             heapFixups.push_back({code.size(), heapOffsetRVA}); emit32(0);  // rdx = offset
             emit8(0x49); emit8(0x89); emit8(0xC0); // r8 = rax (save heapArea)
             emit8(0x48); emit8(0x03); emit8(0xCA); // rcx = totalSize + offset = newOffset
-            emit8(0x48); emit8(0x81); emit8(0xF9); emit32(64 * 1024 * 1024);
+            emit8(0x48); emit8(0x81); emit8(0xF9); emit32(512 * 1024 * 1024);
             int fl = newLabel();
             emit8(0x0F); emit8(0x87); jmpFixups.push_back({code.size(), fl}); emit32(0);
             emit8(0x48); emit8(0x89); emit8(0x0D);
@@ -3647,7 +3687,7 @@ if (auto arr = dynamic_cast<ArrayAccessExpr*>(expr)) {
             heapFixups.push_back({code.size(), heapOffsetRVA}); emit32(0);
             emit8(0x49); emit8(0x89); emit8(0xC0); // mov r8, rax (save heapArea)
             emit8(0x48); emit8(0x03); emit8(0xCA); // rcx = totalSize + offset = newOffset
-            emit8(0x48); emit8(0x81); emit8(0xF9); emit32(64 * 1024 * 1024);
+            emit8(0x48); emit8(0x81); emit8(0xF9); emit32(512 * 1024 * 1024);
             int scFail = newLabel();
             emit8(0x0F); emit8(0x87);
             jmpFixups.push_back({code.size(), scFail}); emit32(0);
@@ -3711,9 +3751,11 @@ if (auto arr = dynamic_cast<ArrayAccessExpr*>(expr)) {
             emit8(0x48); emit8(0x0F); emit8(0xAF); emit8(0xD0); // imul rdx, rax
             emitAdd(2, 3);
             emit8(0x48); emit8(0x83); emit8(0xC2); emit8(32);
-            // Load gen, bump
-            emitLoadQwordDisp8(0, 2, 0); // rax = gen
+            // Bump the generation BEFORE packing: the handle must carry the
+            // generation of the live slot, and a fresh pool starts at 0 —
+            // packing the old value would make the first handle 0.
             emitIncQwordDisp8(2, 0);     // gen++
+            emitLoadQwordDisp8(0, 2, 0); // rax = gen (new)
             // Pack: (gen << 32) | idx
             emit8(0x48); emit8(0xC1); emit8(0xE0); emit8(0x20); // shl rax, 32
             emit8(0x59); // pop rcx (idx)
