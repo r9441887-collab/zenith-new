@@ -10630,6 +10630,18 @@ func cgTryLinuxCall(c: int) -> int
                 end
             end
         end
+        # Массивный доступ a[i] имеет тип элемента — строковый массив (`[N]string`):
+        if isStringArg == 0
+            if cgTag(arg) == N_ARRAYACC
+                var vi2: int = cgVarFind(cgF(cgF(arg, 0), 0))
+                if vi2 >= 0
+                    var tp2: int = cgViType[vi2]
+                    if cgTk(tp2) == TK_STRING && cgTIsPtr(tp2) == 0
+                        isStringArg = 1
+                    end
+                end
+            end
+        end
 
         if isStringArg == 1
             # ================= строковый аргумент =================

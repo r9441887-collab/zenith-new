@@ -42,6 +42,8 @@ const SSIR_BR: int = 11
 const SSIR_BRZ: int = 12
 const SSIR_RET: int = 13
 const SSIR_PARAM: int = 14
+const SSIR_ALOAD: int = 15
+const SSIR_ASTORE: int = 16
 
 # binary op ids
 const SSIR_ADD: int = 1
@@ -89,6 +91,7 @@ const SSIR_B_PRINT_INT_E: int = 4
 const SSIR_B_PRINT_STR_E: int = 5
 const SSIR_B_PRINT_FLT_E: int = 6
 const SSIR_B_EXIT: int = 7
+const SSIR_B_ALLOC: int = 8
 
 # newline flag OR-ed into a print builtin id
 const SSIR_B_NL: int = 16
@@ -708,12 +711,18 @@ func ssirCollectFuncs()
 end
 
 # ===================== variable setup =====================
-func ssirAgainstUnsupportedVar(name: int, tp: int, arr: int) -> int
-    if arr != 0
-        ssirErrLit("SSA IR: arrays are not supported yet: ")
-        ssirErrAppendStrId(name)
-        return 1
+var ssirArrLen: [262144]int
+var ssirArrElem: [262144]int
+
+# размер элемента массива (8 байт = int/float/string/ptr; bool = 4)
+func ssirArrElemSize(elemTC: int) -> int
+    if elemTC == SSIR_T_BOOL
+        return 4
     end
+    return 8
+end
+
+func ssirAgainstUnsupportedVar(name: int, tp: int, arr: int) -> int
     var k: int = cgTk(tp)
     if k == 9
         ssirErrLit("SSA IR: struct/class locals are not supported yet: ")
@@ -741,6 +750,18 @@ func ssirDeclareLocal(name: int, tp: int, arr: int, kind: int) -> int
     var reg: int = ssirNewReg(tc, kind, name)
     if reg == 0
         return 0
+    end
+    if arr != 0
+        if arr < 0
+            ssirErrLit("SSA IR: dynamic arrays are not supported in the SSA MVP: ")
+            ssirErrAppendStrId(name)
+            return 0
+        end
+        var elemK: int = ssirKind(tc)
+        var sz: int = arr * ssirArrElemSize(elemK)
+        ssirArrLen[reg] = arr
+        ssirArrElem[reg] = elemK
+        ssirEmit(SSIR_BCALL, reg, 0, 1, 0, sz, SSIR_B_ALLOC, 0)
     end
     ssirVarAdd(name, reg)
     cgVarPut(name, 0, tp, 0, 0, 0)
@@ -1242,6 +1263,23 @@ func ssirExpr(e: int) -> int
     if t == 10
         return ssirCallExpr(e)
     end
+    if t == 9
+        var arrName: int = azGet(cgF(e, 0), 0)
+        var base: int = ssirVarFind(arrName)
+        if base == 0
+            ssirErrLit("SSA IR: unknown array variable: ")
+            ssirErrAppendStrId(arrName)
+            return 0
+        end
+        var idx: int = ssirExpr(cgF(e, 1))
+        if ssirHasErr() != 0
+            return 0
+        end
+        var elemTC: int = ssirArrElem[base]
+        var d: int = ssirNewReg(elemTC, SSIR_K_TEMP, 0)
+        ssirEmit(SSIR_ALOAD, d, base, idx, 0, 0, 0, elemTC)
+        return d
+    end
     ssirErrLit("SSA IR: unsupported expression kind ")
     ssirErrInt(t)
     return 0
@@ -1303,15 +1341,31 @@ func ssirStmt(s: int) -> int
         return 0
     end
     if st == 15
-        if cgF(s, 1) != 0 || cgF(s, 3) != 0
-            ssirErrLit("SSA IR: member/array assignments are not supported yet")
-            return 1
-        end
         var name2: int = cgF(s, 0)
         var reg2: int = ssirVarFind(name2)
         if reg2 == 0
             ssirErrLit("SSA IR: unknown assignment target: ")
             ssirErrAppendStrId(name2)
+            return 1
+        end
+        if ssirArrLen[reg2] != 0
+            # a[i] = v — SSIR_ASTORE (простые локалы, чтобы осталось место аллокатору)
+            var aidx: int = ssirExpr(cgF(s, 3))
+            if ssirHasErr() != 0
+                return 1
+            end
+            var av2: int = ssirExpr(cgF(s, 4))
+            if ssirHasErr() != 0
+                return 1
+            end
+            var etc: int = ssirExprTC(cgF(s, 4))
+            var elem: int = ssirArrElem[reg2]
+            av2 = ssirCoerce(av2, etc, elem)
+            ssirEmit(SSIR_ASTORE, 0, reg2, aidx, av2, 0, 0, elem)
+            return 0
+        end
+        if cgF(s, 1) != 0 || cgF(s, 3) != 0
+            ssirErrLit("SSA IR: member/array assignments are not supported yet")
             return 1
         end
         var v2: int = ssirExpr(cgF(s, 4))
@@ -2066,6 +2120,12 @@ end
 # ===================== build / dump API =====================
 func ssirReset()
     ssirErrReset()
+    var ai: int = 0
+    while ai < SSIR_MAX_REGS
+        ssirArrLen[ai] = 0
+        ssirArrElem[ai] = 0
+        ai = ai + 1
+    end
     ssirIN = 0
     ssirBN = 0
     ssirRVN = 0

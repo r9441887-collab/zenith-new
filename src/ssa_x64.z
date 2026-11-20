@@ -233,6 +233,14 @@ func ssixColPass(fi: int)
     end
 end
 
+# размер элемента массива (bool=4, остальное=8 — int/float/string/ptr)
+func ssixArrElemSize(elemTC: int) -> int
+    if elemTC == SSIR_T_BOOL
+        return 4
+    end
+    return 8
+end
+
 func ssixEmit() -> int
     cgFreshState()
     cgComputeSectionRVAs()
@@ -494,6 +502,85 @@ func ssixEmitInst(b: int, i: int) -> int
         var a: int = ssirA[i]
         var r: int = ssixGpGet(a)
         ssixGpPut(d, r, ssixColG[a] == 0)
+        return 0
+    end
+    if op == SSIR_ALOAD
+        var d: int = ssirDst[i]
+        var a: int = ssirA[i]
+        var idx: int = ssirB[i]
+        var esz: int = ssixArrElemSize(ssirType[i])
+        var rA: int = ssixGpGet(a)
+        var rI: int = ssixGpGet(idx)
+        var rM: int = ssixAllocTmp()
+        if rM >= 0
+            var scale: int = 0
+            if esz == 8
+                scale = 3
+            else if esz == 4
+                scale = 2
+            else if esz == 2
+                scale = 1
+            end
+            # rM = rA + rI * esz (LEA, индексный регистр rI не меняется)
+            emit8(0x48)
+            emit8(0x8D)
+            emit8(0x00 | ((rM & 7) << 3) | 0x04)
+            emit8((scale << 6) | ((rI & 7) << 3) | (rA & 7))
+            var rRes: int = ssixAllocTmp()
+            if rRes >= 0
+                emit8(0x48)
+                emit8(0x8B)
+                emit8(0x00 | ((rRes & 7) << 3) | (rM & 7))
+                ssixGpPut(d, rRes, 1)
+            end
+            freeReg(rM)
+        end
+        if ssixColG[a] == 0
+            freeReg(rA)
+        end
+        if ssixColG[idx] == 0
+            freeReg(rI)
+        end
+        return 0
+    end
+    if op == SSIR_ASTORE
+        var a: int = ssirA[i]
+        var idx: int = ssirB[i]
+        var v: int = ssirC[i]
+        var esz: int = ssixArrElemSize(ssirType[i])
+        var rA: int = ssixGpGet(a)
+        var rI: int = ssixGpGet(idx)
+        var rV: int = ssixGpGet(v)
+        var rM: int = ssixAllocTmp()
+        if rM >= 0
+            var scale: int = 0
+            if esz == 8
+                scale = 3
+            else if esz == 4
+                scale = 2
+            else if esz == 2
+                scale = 1
+            end
+            emit8(0x48)
+            emit8(0x8D)
+            emit8(0x00 | ((rM & 7) << 3) | 0x04)
+            emit8((scale << 6) | ((rI & 7) << 3) | (rA & 7))
+            if rV >= 0
+                emit8(0x48)
+                emit8(0x89)
+                emit8(0x00 | ((rV & 7) << 3) | (rM & 7))
+            end
+            freeReg(rM)
+        end
+        if ssixColG[v] == 0 && rV >= 0
+            freeReg(rV)
+        end
+        if ssixColG[a] == 0
+            freeReg(rA)
+        end
+        if ssixColG[idx] == 0
+            freeReg(rI)
+        end
         return 0
     end
     if op == SSIR_BIN
@@ -840,6 +927,28 @@ func ssixEmitInst(b: int, i: int) -> int
             emit32(231)
             emit8(0x0F)
             emit8(0x05)
+            return 0
+        end
+        if bc == SSIR_B_ALLOC
+            # mmap(NULL, len, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)
+            var dst: int = ssirDst[i]
+            var len: int = ssirImm[i]
+            emitMovRegImm(7, 0)          # rdi = 0
+            emitMovRegImm(6, len)        # rsi = len
+            emitMovRegImm(2, 3)          # rdx = 3 (PROT_RW)
+            emit8(0x41)
+            emit8(0xBA)
+            emit32(0x22)                 # r10d = 0x22 (MAP_PRIVATE|MAP_ANON)
+            emit8(0x41)
+            emit8(0xB8)
+            emit32(0xFFFFFFFF)           # r8d = -1
+            emit8(0x41)
+            emit8(0xB9)
+            emit32(0)                    # r9d = 0
+            emitMovRegImm(0, 9)          # rax = 9 (mmap)
+            emit8(0x0F)
+            emit8(0x05)                  # syscall
+            ssixGpPut(dst, 0, 1)
             return 0
         end
         var kind: int = bc
