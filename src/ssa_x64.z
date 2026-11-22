@@ -58,6 +58,7 @@ end
 var ssixColG: [4096]int
 var ssixColDef: [4096]int
 var ssixColLast: [4096]int
+var ssixBlkEnd: [16384]int
 var ssixColVal: [4096]int
 var ssixColValN: int
 var ssixGPCols: [6]int
@@ -183,6 +184,7 @@ func ssixColPass(fi: int)
             end
             ip = ssirBNext[ip]
         end
+        ssixBlkEnd[bb] = seq
         b = b + 1
     end
     # phi-значения: консервативно — всегда конфликтуют со всеми
@@ -192,9 +194,24 @@ func ssixColPass(fi: int)
         var p: int = ssirBPhiHead[pb]
         while p >= 0
             var pd: int = ssirPhiDst[p]
-            if pd != 0 && ssixColValN < 4096
-                ssixColVal[ssixColValN] = pd
-                ssixColValN = ssixColValN + 1
+            if pd != 0
+                if ssixColValN < 4096
+                    ssixColVal[ssixColValN] = pd
+                    ssixColValN = ssixColValN + 1
+                end
+                ssixColDef[pd] = 1
+                ssixColLast[pd] = 1000000
+            end
+            var rin: int = ssirPhiInHead[p]
+            while rin >= 0
+                var fb: int = ssirPhiInBlock[rin]
+                var inv: int = ssirPhiInVal[rin]
+                if inv != 0 && ssixColDef[inv] > 0
+                    if ssixColLast[inv] < ssixBlkEnd[fb]
+                        ssixColLast[inv] = ssixBlkEnd[fb]
+                    end
+                end
+                rin = ssirPhiInNext[rin]
             end
             p = ssirPhiNext[p]
         end
