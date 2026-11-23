@@ -370,6 +370,10 @@ var ssixGvnKeyN: int = 0
 var ssixGvnKey: [262144]int
 var ssixGvnVal: [262144]int
 var ssixGvnDefBlk: [262144]int
+var ssixDead: [262144]int
+var ssixUseCnt: [262144]int
+var ssixMseKey: [262144]int
+var ssixMseVal: [262144]int
 
 func ssixCstIs(v: int) -> int
     if v >= 1 && v < 262144
@@ -802,6 +806,241 @@ func ssixOptGVN(fi: int) -> int
     return 0
 end
 
+# ===================== Оптимизация SSA: MemCSE (порт из C++ IRSSA ssaMemCSE) =====================
+# CSE перечислений ALOAD с одинаковым (base, idx) в пределах блока; карта
+# сбрасывается на ASTORE/CALL. Использует более ранний экземпляр.
+func ssixOptMemCSE(fi: int) -> int
+    var changed: int = 1
+    var guard: int = 0
+    while changed == 1
+        if guard > 64
+            return 0
+        end
+        changed = 0
+        var mi: int = 0
+        while mi < ssirFnBN[fi]
+            var mb: int = ssirFnB0[fi] + mi
+            if ssirBReach[mb] == 1
+                var ii3: int = ssirBHead[mb]
+                var mk: int = 0
+                while ii3 != 0
+                    var top3: int = ssirOp[ii3]
+                    if top3 == SSIR_ASTORE || top3 == SSIR_CALL || top3 == SSIR_BCALL || top3 == SSIR_RET
+                        mk = 0
+                    end
+                    if top3 == SSIR_ALOAD
+                        var lk: int = ssirA[ii3] * 262144 + ssirB[ii3]
+                        var lt: int = 0
+                        var foundL: int = 0 - 1
+                        while lt < mk
+                            if ssixMseKey[lt] == lk
+                                foundL = ssixMseVal[lt]
+                            end
+                            lt = lt + 1
+                        end
+                        if foundL != 0 - 1 && foundL != ssirDst[ii3]
+                            var us2: int = ssirBHead[mb]
+                            while us2 != 0
+                                if us2 != ii3
+                                    var opu2: int = ssirOp[us2]
+                                    if opu2 == SSIR_BIN || opu2 == SSIR_MOV || opu2 == SSIR_UN || opu2 == SSIR_CMP
+                                        var du2: int = ssirDst[us2]
+                                        if du2 == ssirDst[ii3]
+                                            if opu2 == SSIR_MOV || opu2 == SSIR_UN
+                                                if ssirA[us2] == ssirDst[ii3]
+                                                    ssirA[us2] = foundL
+                                                end
+                                            else
+                                                if ssirA[us2] == ssirDst[ii3]
+                                                    ssirA[us2] = foundL
+                                                end
+                                                if ssirB[us2] == ssirDst[ii3]
+                                                    ssirB[us2] = foundL
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                                us2 = ssirBNext[us2]
+                            end
+                            changed = 1
+                        end
+                        mk = mk + 1
+                        ssixMseKey[mk - 1] = lk
+                        ssixMseVal[mk - 1] = ssirDst[ii3]
+                    end
+                    ii3 = ssirBNext[ii3]
+                end
+            end
+            mi = mi + 1
+        end
+        guard = guard + 1
+    end
+    return 0
+end
+
+# ===================== Оптимизация SSA: DCE (порт из C++ IRSSA ssaDCE) =====================
+# Чистые BIN/MOV/UN/CMP/CONST с нулевым числом использований помечаются
+# мёртвыми (флаг ssixDead, читается эмиттером). Использования считаются и
+# через phi-in-edges, чтобы не убрать значение, живое только через phi.
+func ssixOptDCE(fi: int) -> int
+    var changed: int = 1
+    var guard: int = 0
+    while changed == 1
+        if guard > 64
+            return 0
+        end
+        changed = 0
+        var ku: int = 0
+        while ku < ssirFnValN[fi]
+            var vv: int = ssirFnVal0[fi] + ku
+            ssixUseCnt[vv] = 0
+            ku = ku + 1
+        end
+        var cu: int = 0
+        while cu < ssirFnBN[fi]
+            var cb: int = ssirFnB0[fi] + cu
+            if ssirBReach[cb] == 1
+                var ii5: int = ssirBHead[cb]
+                while ii5 != 0
+                    var top5: int = ssirOp[ii5]
+                    if top5 == SSIR_BIN
+                        var b1: int = ssirA[ii5]
+                        var b2: int = ssirB[ii5]
+                        if b1 >= ssirFnVal0[fi] && b1 < ssirFnVal0[fi] + ssirFnValN[fi]
+                            ssixUseCnt[b1] = ssixUseCnt[b1] + 1
+                        end
+                        if b2 >= ssirFnVal0[fi] && b2 < ssirFnVal0[fi] + ssirFnValN[fi]
+                            ssixUseCnt[b2] = ssixUseCnt[b2] + 1
+                        end
+                    else
+                        if top5 == SSIR_CMP
+                            var b20: int = ssirA[ii5]
+                            var b21: int = ssirB[ii5]
+                            if b20 >= ssirFnVal0[fi] && b20 < ssirFnVal0[fi] + ssirFnValN[fi]
+                                ssixUseCnt[b20] = ssixUseCnt[b20] + 1
+                            end
+                            if b21 >= ssirFnVal0[fi] && b21 < ssirFnVal0[fi] + ssirFnValN[fi]
+                                ssixUseCnt[b21] = ssixUseCnt[b21] + 1
+                            end
+                        end
+                        if top5 == SSIR_MOV || top5 == SSIR_UN
+                            var b3: int = ssirA[ii5]
+                            if b3 >= ssirFnVal0[fi] && b3 < ssirFnVal0[fi] + ssirFnValN[fi]
+                                ssixUseCnt[b3] = ssixUseCnt[b3] + 1
+                            end
+                        end
+                        if top5 == SSIR_RET
+                            var b4: int = ssirA[ii5]
+                            if b4 >= ssirFnVal0[fi] && b4 < ssirFnVal0[fi] + ssirFnValN[fi]
+                                ssixUseCnt[b4] = ssixUseCnt[b4] + 1
+                            end
+                        end
+                        if top5 == SSIR_BRZ
+                            var b5: int = ssirA[ii5]
+                            if b5 >= ssirFnVal0[fi] && b5 < ssirFnVal0[fi] + ssirFnValN[fi]
+                                ssixUseCnt[b5] = ssixUseCnt[b5] + 1
+                            end
+                        end
+                        if top5 == SSIR_BCALL || top5 == SSIR_CALL
+                            var b6: int = ssirB[ii5]
+                            var b24: int = 0
+                            while b24 < b6
+                                var b25: int = ssixArgVal[b24]
+                                if b25 >= ssirFnVal0[fi] && b25 < ssirFnVal0[fi] + ssirFnValN[fi]
+                                    ssixUseCnt[b25] = ssixUseCnt[b25] + 1
+                                end
+                                b24 = b24 + 1
+                            end
+                        end
+                        if top5 == SSIR_ARG
+                            var b26: int = ssirB[ii5]
+                            if b26 >= ssirFnVal0[fi] && b26 < ssirFnVal0[fi] + ssirFnValN[fi]
+                                ssixUseCnt[b26] = ssixUseCnt[b26] + 1
+                            end
+                        end
+                        if top5 == SSIR_ALOAD
+                            var b8: int = ssirA[ii5]
+                            var b9: int = ssirB[ii5]
+                            if b8 >= ssirFnVal0[fi] && b8 < ssirFnVal0[fi] + ssirFnValN[fi]
+                                ssixUseCnt[b8] = ssixUseCnt[b8] + 1
+                            end
+                            if b9 >= ssirFnVal0[fi] && b9 < ssirFnVal0[fi] + ssirFnValN[fi]
+                                ssixUseCnt[b9] = ssixUseCnt[b9] + 1
+                            end
+                        end
+                        if top5 == SSIR_ASTORE
+                            var b7: int = ssirC[ii5]
+                            if b7 >= ssirFnVal0[fi] && b7 < ssirFnVal0[fi] + ssirFnValN[fi]
+                                ssixUseCnt[b7] = ssixUseCnt[b7] + 1
+                            end
+                            var b22: int = ssirA[ii5]
+                            var b23: int = ssirB[ii5]
+                            if b22 >= ssirFnVal0[fi] && b22 < ssirFnVal0[fi] + ssirFnValN[fi]
+                                ssixUseCnt[b22] = ssixUseCnt[b22] + 1
+                            end
+                            if b23 >= ssirFnVal0[fi] && b23 < ssirFnVal0[fi] + ssirFnValN[fi]
+                                ssixUseCnt[b23] = ssixUseCnt[b23] + 1
+                            end
+                        end
+                    end
+                    ii5 = ssirBNext[ii5]
+                end
+            end
+            cu = cu + 1
+        end
+        var cp: int = 0
+        while cp < ssirFnBN[fi]
+            var cb2: int = ssirFnB0[fi] + cp
+            if ssirBReach[cb2] == 1
+                var csi: int = 0
+                while csi < ssirBSuccN[cb2]
+                    var s2: int = ssirBSucc[cb2 * SSIR_MAX_PRED + csi]
+                    var pq: int = ssirBPhiHead[s2]
+                    while pq >= 0
+                        var pin: int = ssirPhiInHead[pq]
+                        while pin >= 0
+                            var vphi: int = ssirPhiInVal[pin]
+                            if vphi >= ssirFnVal0[fi] && vphi < ssirFnVal0[fi] + ssirFnValN[fi]
+                                ssixUseCnt[vphi] = ssixUseCnt[vphi] + 1
+                            end
+                            pin = ssirPhiInNext[pin]
+                        end
+                        pq = ssirPhiNext[pq]
+                    end
+                    csi = csi + 1
+                end
+            end
+            cp = cp + 1
+        end
+        var cd2: int = 0
+        while cd2 < ssirFnBN[fi]
+            var cbd2: int = ssirFnB0[fi] + cd2
+            if ssirBReach[cbd2] == 1
+                var ii7: int = ssirBHead[cbd2]
+                while ii7 != 0
+                    var top7: int = ssirOp[ii7]
+                    if top7 == SSIR_BIN || top7 == SSIR_MOV || top7 == SSIR_UN || top7 == SSIR_CMP || top7 == SSIR_CONST
+                        var dd7: int = ssirDst[ii7]
+                        if dd7 != 0 && dd7 >= ssirFnVal0[fi] && dd7 < ssirFnVal0[fi] + ssirFnValN[fi]
+                            if ssixUseCnt[dd7] == 0
+                                if ssixDead[ii7] == 0
+                                    ssixDead[ii7] = 1
+                                    changed = 1
+                                end
+                            end
+                        end
+                    end
+                    ii7 = ssirBNext[ii7]
+                end
+            end
+            cd2 = cd2 + 1
+        end
+        guard = guard + 1
+    end
+    return 0
+end
+
 func ssixArrElemSize(elemTC: int) -> int
     if elemTC == SSIR_T_BOOL
         return 4
@@ -1129,6 +1368,8 @@ func ssixEmitFn(fi: int) -> int
     ssixOptConstFold(fi)
     ssixOptBranchFold(fi)
     ssixOptGVN(fi)
+    ssixOptMemCSE(fi)
+    ssixOptDCE(fi)
     ssixColPass(fi)
     ssixAvMapDetect(fi)
     var frameSize: int = ssixFrameSize()
@@ -1230,8 +1471,10 @@ func ssixEmitBlock(b: int) -> int
         if op == SSIR_BR || op == SSIR_BRZ || op == SSIR_RET
             i = 0
         else
-            if ssixEmitInst(b, i) != 0
-                return 1
+            if ssixDead[i] == 0
+                if ssixEmitInst(b, i) != 0
+                    return 1
+                end
             end
             cgRegsUsed = 0
             cgXmmUsed = 0
