@@ -1325,6 +1325,16 @@ func ssirStmt(s: int) -> int
             ssirErrAppendStrId(name)
             return 1
         end
+        if ssirArrLen[reg] != 0
+            # Указатель массива уже определён BCALL alloc в ssirDeclareLocal.
+            # MOV нуля ниже затирал бы его SSA-значение (база становилась 0).
+            if cgF(s, 7) != 0
+                ssirErrLit("SSA IR: array initializers are not supported yet: ")
+                ssirErrAppendStrId(name)
+                return 1
+            end
+            return 0
+        end
         var init: int = cgF(s, 7)
         var v: int = 0
         if init != 0
@@ -1994,6 +2004,16 @@ func ssirRenameBlock(b: int) -> int
             ssirB[i] = ssirResolveUse(ssirB[i])
         else if op == SSIR_ARG
             ssirB[i] = ssirResolveUse(ssirB[i])
+        else if op == SSIR_ALOAD
+            # база и индекс массива — тоже SSA-значения, их обязательно
+            # переименовывать; иначе сырой id регистра читается как чужое
+            # SSA-значение (a[1] превращался в a[0]/a[значение]).
+            ssirA[i] = ssirResolveUse(ssirA[i])
+            ssirB[i] = ssirResolveUse(ssirB[i])
+        else if op == SSIR_ASTORE
+            ssirA[i] = ssirResolveUse(ssirA[i])
+            ssirB[i] = ssirResolveUse(ssirB[i])
+            ssirC[i] = ssirResolveUse(ssirC[i])
         else if op == SSIR_BRZ
             ssirA[i] = ssirResolveUse(ssirA[i])
         else if op == SSIR_RET
@@ -2368,6 +2388,18 @@ func ssirDumpFunc(fi: int)
                     ssirOutLit(" (")
                     ssirOutNum(ssirB[ip])
                     ssirOutLit(" args)")
+                else if op == SSIR_ASTORE
+                    ssirOutLit("astore base ")
+                    ssirDumpVal(ssirA[ip])
+                    ssirOutLit(" idx ")
+                    ssirDumpVal(ssirB[ip])
+                    ssirOutLit(" val ")
+                    ssirDumpVal(ssirC[ip])
+                else if op == SSIR_ALOAD
+                    ssirOutLit("aload base ")
+                    ssirDumpVal(ssirA[ip])
+                    ssirOutLit(" idx ")
+                    ssirDumpVal(ssirB[ip])
                 else if op == SSIR_BR
                     ssirOutLit("br b")
                     ssirOutNum(ssirId[ip])
