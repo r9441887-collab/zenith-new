@@ -363,6 +363,445 @@ func ssixColPass(fi: int)
 end
 
 # размер элемента массива (bool=4, остальное=8 — int/float/string/ptr)
+var ssixCstHas: [262144]int
+var ssixCstVal: [262144]int
+var ssixFoldRes: int = 0
+var ssixGvnKeyN: int = 0
+var ssixGvnKey: [262144]int
+var ssixGvnVal: [262144]int
+var ssixGvnDefBlk: [262144]int
+
+func ssixCstIs(v: int) -> int
+    if v >= 1 && v < 262144
+        if ssixCstHas[v] == 1
+            return 1
+        end
+    end
+    return 0
+end
+
+# ===================== Оптимизация SSA: constant propagation + folding (порт из C++ IRSSA ssaConstFold) =====================
+# Чистые BIN/CMP/MOV/UN с известными константами переписываются в CONST.
+func ssixFoldOne(i: int) -> int
+    var op: int = ssirOp[i]
+    var dst: int = ssirDst[i]
+    if dst == 0
+        return 0
+    end
+    if ssirRVType[dst] == SSIR_T_FLOAT
+        return 0
+    end
+    if op == SSIR_CONST
+        ssixFoldRes = ssirImm[i]
+        return 1
+    end
+    if op == SSIR_MOV
+        var sa: int = ssirA[i]
+        if ssixCstIs(sa) == 1
+            ssixFoldRes = ssixCstVal[sa]
+            return 1
+        end
+        return 0
+    end
+    if op == SSIR_BIN
+        var ba: int = ssirA[i]
+        var bb: int = ssirB[i]
+        if ssixCstIs(ba) == 0 || ssixCstIs(bb) == 0
+            return 0
+        end
+        var x: int = ssixCstVal[ba]
+        var y: int = ssixCstVal[bb]
+        var r: int = 0
+        var ok: int = 0
+        var code: int = ssirId[i]
+        if code == SSIR_ADD
+            r = x + y
+            ok = 1
+        else
+            if code == SSIR_SUB
+                r = x - y
+                ok = 1
+            else
+                if code == SSIR_MUL
+                    r = x * y
+                    ok = 1
+                else
+                    if code == SSIR_DIV
+                        if y != 0 && (x != -9223372036854775807 - 1 || y != -1)
+                            r = x / y
+                            ok = 1
+                        end
+                    else
+                        if code == SSIR_MOD
+                            if y != 0 && (x != -9223372036854775807 - 1 || y != -1)
+                                r = x % y
+                                ok = 1
+                            end
+                        else
+                            if code == SSIR_AND
+                                r = x & y
+                                ok = 1
+                            else
+                                if code == SSIR_OR
+                                    r = x | y
+                                    ok = 1
+                                else
+                                    if code == SSIR_XOR
+                                        r = x ^ y
+                                        ok = 1
+                                    else
+                                        if code == SSIR_SHL
+                                            r = x << (y & 63)
+                                            ok = 1
+                                        else
+                                            if code == SSIR_SHR
+                                                r = x >> (y & 63)
+                                                ok = 1
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        if ok == 1
+            ssixFoldRes = r
+            return 1
+        end
+        return 0
+    end
+    if op == SSIR_UN
+        var ua: int = ssirA[i]
+        if ssixCstIs(ua) == 0
+            return 0
+        end
+        var ux: int = ssixCstVal[ua]
+        var uok: int = 0
+        var ur: int = 0
+        if ssirId[i] == SSIR_NEG
+            ur = -ux
+            uok = 1
+        else
+            if ssirId[i] == SSIR_LNOT
+                if ux == 0
+                    ur = 1
+                end
+                uok = 1
+            else
+                if ssirId[i] == SSIR_BNOT
+                    ur = ux ^ -1
+                    uok = 1
+                end
+            end
+        end
+        if uok == 1
+            ssixFoldRes = ur
+            return 1
+        end
+        return 0
+    end
+    if op == SSIR_CMP
+        var ca: int = ssirA[i]
+        var cb: int = ssirB[i]
+        if ssixCstIs(ca) == 0 || ssixCstIs(cb) == 0
+            return 0
+        end
+        var cx: int = ssixCstVal[ca]
+        var cy: int = ssixCstVal[cb]
+        var cr: int = 0
+        var cok: int = 0
+        if ssirId[i] == SSIR_EQ
+            if cx == cy
+                cr = 1
+            end
+            cok = 1
+        else
+            if ssirId[i] == SSIR_NE
+                if cx != cy
+                    cr = 1
+                end
+                cok = 1
+            else
+                if ssirId[i] == SSIR_LT
+                    if cx < cy
+                        cr = 1
+                    end
+                    cok = 1
+                else
+                    if ssirId[i] == SSIR_LE
+                        if cx <= cy
+                            cr = 1
+                        end
+                        cok = 1
+                    else
+                        if ssirId[i] == SSIR_GT
+                            if cx > cy
+                                cr = 1
+                            end
+                            cok = 1
+                        else
+                            if ssirId[i] == SSIR_GE
+                                if cx >= cy
+                                    cr = 1
+                                end
+                                cok = 1
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        if cok == 1
+            ssixFoldRes = cr
+            return 1
+        end
+        return 0
+    end
+    return 0
+end
+
+# проход: константная популяция + fold. Возвращает 1 — функция изменена.
+func ssixOptConstFold(fi: int) -> int
+    var base: int = ssirFnVal0[fi]
+    var cnt: int = ssirFnValN[fi]
+    var k: int = 0
+    while k < cnt
+        var v: int = base + k
+        ssixCstHas[v] = 0
+        ssixCstVal[v] = 0
+        k = k + 1
+    end
+    var bi: int = 0
+    while bi < ssirFnBN[fi]
+        var b: int = ssirFnB0[fi] + bi
+        if ssirBReach[b] == 1
+            var ip: int = ssirBHead[b]
+            while ip != 0
+                if ssirOp[ip] == SSIR_CONST
+                    var d: int = ssirDst[ip]
+                    if d != 0
+                        ssixCstHas[d] = 1
+                        ssixCstVal[d] = ssirImm[ip]
+                    end
+                end
+                ip = ssirBNext[ip]
+            end
+        end
+        bi = bi + 1
+    end
+    var changed: int = 1
+    var guard: int = 0
+    while changed == 1
+        if guard > 64
+            return 0
+        end
+        changed = 0
+        var gi: int = 0
+        while gi < ssirFnBN[fi]
+            var gb: int = ssirFnB0[fi] + gi
+            if ssirBReach[gb] == 1
+                var ii: int = ssirBHead[gb]
+                while ii != 0
+                    if ssirOp[ii] == SSIR_MOV || ssirOp[ii] == SSIR_BIN || ssirOp[ii] == SSIR_UN || ssirOp[ii] == SSIR_CMP
+                        if ssixFoldOne(ii) == 1
+                            ssirOp[ii] = SSIR_CONST
+                            ssirImm[ii] = ssixFoldRes
+                            ssirA[ii] = 0
+                            ssirB[ii] = 0
+                            ssirC[ii] = 0
+                            var dv: int = ssirDst[ii]
+                            ssixCstHas[dv] = 1
+                            ssixCstVal[dv] = ssixFoldRes
+                            changed = 1
+                        end
+                    end
+                    ii = ssirBNext[ii]
+                end
+            end
+            gi = gi + 1
+        end
+        guard = guard + 1
+    end
+    return 0
+end
+
+# ===================== Оптимизация SSA: branch folding (порт из C++ IRSSA ssaBranchFold) =====================
+# BRZ с известным константным условием -> безветвление (неприемлемый лист
+# терялся бы: мы просто переписываем terminator в безусловный BR.
+func ssixOptBranchFold(fi: int) -> int
+    var changed: int = 1
+    var guard: int = 0
+    while changed == 1
+        if guard > 64
+            return 0
+        end
+        changed = 0
+        var gi: int = 0
+        while gi < ssirFnBN[fi]
+            var gb: int = ssirFnB0[fi] + gi
+            if ssirBReach[gb] == 1
+                var ii: int = ssirBHead[gb]
+                while ii != 0
+                    if ssirOp[ii] == SSIR_BRZ
+                        var c: int = ssirA[ii]
+                        if ssixCstIs(c) == 1
+                            var cv: int = ssixCstVal[c]
+                            var tgt: int = 0
+                            if cv != 0
+                                tgt = ssirB[ii]
+                            else
+                                tgt = ssirId[ii]
+                            end
+                            ssirOp[ii] = SSIR_BR
+                            ssirB[ii] = tgt
+                            ssirId[ii] = tgt
+                            ssirA[ii] = 0
+                            ssirC[ii] = 0
+                            changed = 1
+                        end
+                    end
+                    ii = ssirBNext[ii]
+                end
+            end
+            gi = gi + 1
+        end
+        guard = guard + 1
+    end
+    return 0
+end
+
+func ssixDomBlock(a: int, b: int) -> int
+    var x: int = b
+    while x != a
+        if x == 0 - 1
+            return 0
+        end
+        if x == ssirFnEntry[ssixCurFn]
+            return 0
+        end
+        x = ssirBIdom[x]
+    end
+    return 1
+end
+
+func ssixOptGVN(fi: int) -> int
+    var changed: int = 1
+    var guard: int = 0
+    while changed == 1
+        if guard > 16
+            return 0
+        end
+        changed = 0
+        var t: int = 0
+        while t < ssixGvnKeyN
+            ssixGvnKey[t] = 0 - 1
+            ssixGvnVal[t] = 0 - 1
+            t = t + 1
+        end
+        ssixGvnKeyN = 0
+        var di: int = 0
+        while di < ssirFnBN[fi]
+            var db: int = ssirFnB0[fi] + di
+            if ssirBReach[db] == 1
+                var ip2: int = ssirBHead[db]
+                while ip2 != 0
+                    var op3: int = ssirOp[ip2]
+                    if op3 == SSIR_BIN || op3 == SSIR_CMP || op3 == SSIR_UN || op3 == SSIR_MOV
+                        var d3: int = ssirDst[ip2]
+                        if d3 != 0
+                            ssixGvnDefBlk[d3] = db
+                        end
+                    end
+                    ip2 = ssirBNext[ip2]
+                end
+            end
+            di = di + 1
+        end
+        var gi2: int = 0
+        while gi2 < ssirFnBN[fi]
+            var gb2: int = ssirFnB0[fi] + gi2
+            if ssirBReach[gb2] == 1
+                var ii2: int = ssirBHead[gb2]
+                while ii2 != 0
+                    var op4: int = ssirOp[ii2]
+                    if op4 == SSIR_BIN || op4 == SSIR_CMP || op4 == SSIR_UN || op4 == SSIR_MOV
+                        var d4: int = ssirDst[ii2]
+                        if d4 != 0
+                            var key4: int = 0
+                            if op4 == SSIR_MOV
+                                key4 = SSIR_MOV * 68719476736 + ssirA[ii2] * 262144
+                            else
+                                if op4 == SSIR_BIN || op4 == SSIR_CMP
+                                    key4 = op4 * 68719476736 + ssirA[ii2] * 262144 + ssirB[ii2]
+                                else
+                                    key4 = op4 * 68719476736 + ssirA[ii2] * 262144
+                                end
+                            end
+                            var found2: int = 0 - 1
+                            var tk: int = 0
+                            while tk < ssixGvnKeyN
+                                if ssixGvnKey[tk] == key4
+                                    found2 = ssixGvnVal[tk]
+                                    break
+                                end
+                                tk = tk + 1
+                            end
+                            if found2 != 0 - 1 && found2 != d4 && ssixDomBlock(ssixGvnDefBlk[found2], gb2) == 1
+                                var us: int = ssirBHead[gb2]
+                                while us != 0
+                                    if us != ii2
+                                        var opu: int = ssirOp[us]
+                                        if opu == SSIR_BIN || opu == SSIR_MOV || opu == SSIR_UN || opu == SSIR_CMP
+                                            var du: int = ssirDst[us]
+                                            if du != d4
+                                                if opu == SSIR_BIN
+                                                    if ssirA[us] == d4
+                                                        ssirA[us] = found2
+                                                    end
+                                                    if ssirB[us] == d4
+                                                        ssirB[us] = found2
+                                                    end
+                                                else
+                                                    if opu == SSIR_MOV
+                                                        if ssirA[us] == d4
+                                                            ssirA[us] = found2
+                                                        end
+                                                    else
+                                                        if ssirA[us] == d4
+                                                            ssirA[us] = found2
+                                                        end
+                                                        if opu == SSIR_CMP
+                                                            if ssirB[us] == d4
+                                                                ssirB[us] = found2
+                                                            end
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                    us = ssirBNext[us]
+                                end
+                                ssixGvnKeyN = ssixGvnKeyN + 1
+                                ssixGvnKey[ssixGvnKeyN] = key4
+                                ssixGvnVal[ssixGvnKeyN] = d4
+                                changed = 1
+                            end
+                        end
+                    end
+                    ii2 = ssirBNext[ii2]
+                end
+            end
+            gi2 = gi2 + 1
+        end
+        guard = guard + 1
+    end
+    return 0
+end
+
 func ssixArrElemSize(elemTC: int) -> int
     if elemTC == SSIR_T_BOOL
         return 4
@@ -687,6 +1126,9 @@ func ssixEmitFn(fi: int) -> int
     end
     var fid: int = ssirFnFid[fi]
     ssixCurFn = fi
+    ssixOptConstFold(fi)
+    ssixOptBranchFold(fi)
+    ssixOptGVN(fi)
     ssixColPass(fi)
     ssixAvMapDetect(fi)
     var frameSize: int = ssixFrameSize()
