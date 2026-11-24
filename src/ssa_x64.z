@@ -904,6 +904,12 @@ func ssixOptDCE(fi: int) -> int
                 var ii5: int = ssirBHead[cb]
                 while ii5 != 0
                     var top5: int = ssirOp[ii5]
+                    # Мёртвые (garbage) инструкции не должны поддерживать
+                    # жизнь своих операндов — иначе цепочка A->B->C чистится
+                    # только на один уровень за проход (как в C++ ssaDCE).
+                    if ssixDead[ii5] == 1
+                        top5 = 0 - 1
+                    end
                     if top5 == SSIR_BIN
                         var b1: int = ssirA[ii5]
                         var b2: int = ssirB[ii5]
@@ -1972,6 +1978,7 @@ func ssixEmitFn(fi: int) -> int
     ssixOptDCE(fi)
     ssixOptLICM(fi)
     ssixOptDCE(fi)
+    ssixOptMemCSE(fi)
     ssixColPass(fi)
     ssixAvMapDetect(fi)
     var frameSize: int = ssixFrameSize()
