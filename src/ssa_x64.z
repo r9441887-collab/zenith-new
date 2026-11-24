@@ -1459,8 +1459,7 @@ var ssixAvCode: int = 0
 var ssixAvN: int = 0
 var ssixAvBody: int = 0
 var ssixAvExit: int = 0
-var ssixAvLbl: int = 0
-var ssixSkipBlk: [16384]int
+var ssixAvIdx: int = 0
 
 # ===================== автовекторизация (SSA, переписанная MVP) =====================
 # Паттерн (в блоке N цикла): ALOAD(a[i]); ALOAD(b[i]); BIN(ADD/SUB/MUL); ASTORE(c[i]).
@@ -1488,14 +1487,164 @@ func ssixAvFindBin(N: int, v: int) -> int
     return 0
 end
 
-func ssixAvScanPattern(N: int) -> int
+# инструкция, определяющая v, в блоке b
+func ssixAvDefIn(b: int, v: int) -> int
+    var ip: int = ssirBHead[b]
+    while ip != 0
+        if ssirDst[ip] == v
+            return ip
+        end
+        ip = ssirBNext[ip]
+    end
+    return 0
+end
+
+# то же по всей функции (константа может быть вынесена из заголовка)
+func ssixAvDefFn(fi: int, v: int) -> int
+    var b: int = 0
+    while b < ssirFnBN[fi]
+        var d: int = ssixAvDefIn(ssirFnB0[fi] + b, v)
+        if d != 0
+            return d
+        end
+        b = b + 1
+    end
+    return 0
+end
+
+# свернуть MOV-цепочку в блоке b
+func ssixAvRootIn(b: int, v: int) -> int
+    var cur: int = v
+    var k: int = 0
+    while k < 8
+        var d: int = ssixAvDefIn(b, cur)
+        if d != 0 && ssirOp[d] == SSIR_MOV
+            cur = ssirA[d]
+            k = k + 1
+        else
+            return cur
+        end
+    end
+    return cur
+end
+
+# константа в блоке b (через MOV-цепочку); -1 если это не константа
+func ssixAvConstIn(b: int, v: int) -> int
+    var d: int = ssixAvDefIn(b, ssixAvRootIn(b, v))
+    if d != 0 && ssirOp[d] == SSIR_CONST
+        return ssirImm[d]
+    end
+    return 0 - 1
+end
+
+# каноническая индукция: ровно один вход phi = 0 и один = add(idx, 1)
+func ssixAvPhiOk(H: int, idx: int) -> int
+    var p: int = ssirBPhiHead[H]
+    while p >= 0
+        if ssirPhiDst[p] == idx
+            # в заголовке допустим только phi-индуктор: иначе AV-путь,
+            # пропускающий защёлку, оставит другие loop-carried значения
+            # на входном значении (s = s + 1 внутри цикла и т.п.).
+            if p != ssirBPhiHead[H] || ssirPhiNext[p] >= 0
+                return 0
+            end
+            var n0: int = 0
+            var n1: int = 0
+            var nIn: int = 0
+            var r: int = ssirPhiInHead[p]
+            while r >= 0
+                nIn = nIn + 1
+                var fb: int = ssirPhiInBlock[r]
+                var d: int = ssixAvDefIn(fb, ssirPhiInVal[r])
+                var k: int = 0
+                while d != 0 && ssirOp[d] == SSIR_MOV && k < 8
+                    d = ssixAvDefIn(fb, ssirA[d])
+                    k = k + 1
+                end
+                if d != 0
+                    if ssirOp[d] == SSIR_CONST && ssirImm[d] == 0
+                        n0 = n0 + 1
+                    else if ssirOp[d] == SSIR_BIN && ssirId[d] == SSIR_ADD
+                        var o1: int = ssirA[d]
+                        var o2: int = ssirB[d]
+                        if o1 == idx && ssixAvConstIn(fb, o2) == 1
+                            n1 = n1 + 1
+                        else if o2 == idx && ssixAvConstIn(fb, o1) == 1
+                            n1 = n1 + 1
+                        end
+                    end
+                end
+                r = ssirPhiInNext[r]
+            end
+            if nIn == 2 && n0 == 1 && n1 == 1
+                return 1
+            end
+            return 0
+        end
+        p = ssirPhiNext[p]
+    end
+    return 0
+end
+
+# в защёлке допустимы только чистые вычисления и переход: AV-путь её
+# пропускает, поэтому эффекты (запись в массив, вызов) недопустимы.
+func ssixAvLatchPure(L: int) -> int
+    var ip: int = ssirBHead[L]
+    while ip != 0
+        var op: int = ssirOp[ip]
+        if op == SSIR_ASTORE || op == SSIR_CALL || op == SSIR_BCALL || op == SSIR_RET
+            return 0
+        end
+        ip = ssirBNext[ip]
+    end
+    return 1
+end
+
+# граница цикла из cmp.lt заголовка; -1 если форма не каноническая.
+# ssixAvIdx — phi-индуктор, который обязан совпадать с индексом в теле.
+func ssixAvLoopBound(fi: int, H: int, last: int) -> int
+    var cond: int = ssirA[last]
+    var ip: int = ssirBHead[H]
+    while ip != 0
+        if ssirOp[ip] == SSIR_CMP && ssirDst[ip] == cond && ssirId[ip] == SSIR_LT
+            var idx: int = ssirA[ip]
+            var bd: int = ssixAvDefIn(H, ssirB[ip])
+            if bd == 0
+                bd = ssixAvDefFn(fi, ssirB[ip])
+            end
+            var k: int = 0
+            while bd != 0 && ssirOp[bd] == SSIR_MOV && k < 8
+                bd = ssixAvDefFn(fi, ssirA[bd])
+                k = k + 1
+            end
+            if bd != 0 && ssirOp[bd] == SSIR_CONST
+                var bound: int = ssirImm[bd]
+                if bound >= 2
+                    if ssixAvPhiOk(H, idx) == 1
+                        ssixAvIdx = idx
+                        return bound
+                    end
+                end
+            end
+            return 0 - 1
+        end
+        ip = ssirBNext[ip]
+    end
+    return 0 - 1
+end
+
+func ssixAvScanPattern(N: int, bound: int) -> int
     # MVP: тело цикла должно состоять ровно из одного ASTORE (паттерн
     # c[i] = a[i] op b[i]) — иначе packed-цикл не воспроизведёт весь корпус.
+    # Вызовы/возврат в теле тоже запрещены: AV-путь их не выполнит.
     var c0: int = ssirBHead[N]
     var nSt: int = 0
     while c0 != 0
-        if ssirOp[c0] == SSIR_ASTORE
+        var op0: int = ssirOp[c0]
+        if op0 == SSIR_ASTORE
             nSt = nSt + 1
+        else if op0 == SSIR_CALL || op0 == SSIR_BCALL || op0 == SSIR_RET
+            return 0
         end
         c0 = ssirBNext[c0]
     end
@@ -1510,7 +1659,7 @@ func ssixAvScanPattern(N: int) -> int
             var v: int = ssirC[ip]
             if cArr != 0 && I != 0 && v != 0
                 # BIN, производящий записываемое значение (текстовый вариант)
-                var bin: int = ssixAvFindBin(N, v)
+                var bin: int = ssixAvFindBin(N, ssixAvRootIn(N, v))
                 if bin == 0
                     # fallback: BIN с операндами — ALOADs с тем же индексом
                     var jp: int = ssirBHead[N]
@@ -1533,14 +1682,18 @@ func ssixAvScanPattern(N: int) -> int
                         if ldA != 0 && ldB != 0
                             var baseA: int = ssirA[ldA]
                             var baseB: int = ssirA[ldB]
-                            if baseA != 0 && baseB != 0 && cArr != 0
-                                if ssirArrLen[baseA] >= 2 && ssirArrLen[baseB] >= 2 && ssirArrLen[cArr] >= 2
+                            # все три обращения — по phi-индуктору цикла
+                            var iA: int = ssixAvRootIn(N, ssirB[ldA])
+                            var iB: int = ssixAvRootIn(N, ssirB[ldB])
+                            var iS: int = ssixAvRootIn(N, I)
+                            if baseA != 0 && baseB != 0 && cArr != 0 && iA == iB && iA == iS && iA == ssixAvIdx
+                                if ssirArrLen[baseA] >= bound && ssirArrLen[baseB] >= bound && ssirArrLen[cArr] >= bound
                                     if ssirArrElem[baseA] == SSIR_T_INT && ssirArrElem[baseB] == SSIR_T_INT && ssirArrElem[cArr] == SSIR_T_INT
                                         ssixAvA = baseA
                                         ssixAvB = baseB
                                         ssixAvC = cArr
                                         ssixAvCode = code
-                                        ssixAvN = ssirArrLen[baseA]
+                                        ssixAvN = bound
                                         if ssixAvA != ssixAvC
                                             return 1
                                         end
@@ -1587,13 +1740,45 @@ func ssixAvMapDetect(fi: int) -> int
                     x = x + 1
                 end
                 if found != 0
-                    ssixAvBody = N
-                    var sr: int = ssixAvScanPattern(N)
-                    if sr == 1
-                        ssixAvSet = 1
-                        ssixAvLbl = newLabel()
-                        # выход из while (нулевая цель BRZ) — после AV-пути выполняем тут
-                        ssixAvExit = ssirId[last]
+                    # тело должно вести в защёлку, а защёлка — назад в заголовок;
+                    # иначе AV-путь, прыгающий сразу на выход, изменит семантику.
+                    var ln: int = ssirBHead[N]
+                    var lastN: int = 0
+                    while ln != 0
+                        lastN = ln
+                        ln = ssirBNext[ln]
+                    end
+                    var chain: int = 0
+                    if lastN != 0 && ssirOp[lastN] == SSIR_BR
+                        var L: int = ssirId[lastN]
+                        var l2: int = ssirBHead[L]
+                        var lastL: int = 0
+                        while l2 != 0
+                            lastL = l2
+                            l2 = ssirBNext[l2]
+                        end
+                        if lastL != 0 && ssirOp[lastL] == SSIR_BR && ssirId[lastL] == H
+                            if ssixAvLatchPure(L) == 1
+                                chain = 1
+                            end
+                        end
+                    end
+                    # ssixAvBody выставляем только после успешного разбора:
+                    # иначе следующий (неподходящий) цикл затрёт тело, оставив
+                    # ssixAvSet=1 от предыдущего — AVX попадёт не в тот блок.
+                    var bound: int = ssixAvLoopBound(fi, H, last)
+                    var E: int = ssirId[last]
+                    # phi на выходе означал бы loop-carried значение, которое
+                    # AV-путь не обновит; E==N/H — не канонический выход.
+                    if chain == 1 && bound >= 2 && E != N && E != H && ssirBPhiHead[E] < 0
+                        var sr: int = ssixAvScanPattern(N, bound)
+                        if sr == 1
+                            ssixAvBody = N
+                            ssixAvSet = 1
+                            # выход из while (нулевая цель BRZ) — после AV-пути выполняем тут
+                            ssixAvExit = E
+                            return 0
+                        end
                     end
                 end
             end
@@ -1604,62 +1789,96 @@ func ssixAvMapDetect(fi: int) -> int
 end
 
 # packed-цикл + скалярный хвост: c[i] = a[i] + b[i] (2 x int64 на 16 байт).
-# Обнуляем цвета значений пропущенных блоков (чтобы освободить пул).
-func ssixAvZeroSkipped(fi: int)
-    var b: int = 0
-    var nb: int = ssirFnBN[fi]
-    while b < nb
-        var bb: int = ssirFnB0[fi] + b
-        if ssixSkipBlk[bb] == 1
-            var ip: int = ssirBHead[bb]
-            while ip != 0
-                if ssixColG[ssirDst[ip]] != 0
-                    ssixColG[ssirDst[ip]] = 0
-                end
-                if ssixColG[ssirA[ip]] != 0
-                    ssixColG[ssirA[ip]] = 0
-                end
-                if ssixColG[ssirB[ip]] != 0
-                    ssixColG[ssirB[ip]] = 0
-                end
-                if ssixColG[ssirC[ip]] != 0
-                    ssixColG[ssirC[ip]] = 0
-                end
-                ip = ssirBNext[ip]
-            end
-        end
-        b = b + 1
+# AVX-код не пользуется регистрами раскраски: он работает на выделенных
+# callee-saved r12..r15/rbx и сохраняет их вокруг себя. Иначе спилл/перекраска
+# могут отобрать регистр у значения, чей код уже сгенерирован (например, у
+# цикла, идущего после векторизованного), и программа зацикливается.
+
+func ssixLoadHiFromBP(r: int, off: int)
+    var rex: int = 0x48
+    if r >= 8
+        rex = rex + 4
     end
+    if off >= -128 && off <= 127
+        emit8(rex)
+        emit8(0x8B)
+        emit8(0x45 | ((r & 7) << 3))
+        emit8(off & 0xFF)
+    else
+        emit8(rex)
+        emit8(0x8B)
+        emit8(0x85 | ((r & 7) << 3))
+        emit32(off)
+    end
+end
+
+func ssixMovHiImm(r: int, v: int)
+    # mov r32, imm32 (zero-extends); REX.W здесь нельзя — это был бы movabs
+    if r >= 8
+        emit8(0x41)
+    end
+    emit8(0xB8 + (r & 7))
+    emit32(v & 0xFFFFFFFF)
+end
+
+# cmp r64, imm32: в отличие от emitCmpImm8 не портит границы > 127
+# знаком-расширенным imm8.
+func ssixCmpImm32(r: int, v: int)
+    var rex: int = 0x48
+    if r >= 8
+        rex = rex + 1
+    end
+    emit8(rex)
+    emit8(0x81)
+    emit8(0xF8 | (r & 7))
+    emit32(v & 0xFFFFFFFF)
 end
 
 func ssixEmitAvMap(fi: int) -> int
     if ssixAvSet == 0
         return 0
     end
-    ssixAvZeroSkipped(fi)
-    # В AV-цикле используются значения тела while; liveness считаем по
-    # концу этого блока, чтобы не забирать регистры живых значений.
-    ssixCurSeq = ssixBlkEnd[ssixAvBody]
-    # AV-путь: ветка из тела цикла приходит сюда — ДО загрузок массивов.
-    emitLabel(ssixAvLbl)
-    var rA: int = ssixGpGet(ssixAvA)
-    var rB: int = ssixGpGet(ssixAvB)
-    var rC: int = ssixGpGet(ssixAvC)
-    if rA < 0 || rB < 0 || rC < 0
-        return 1
+    # Вызывается из ssixEmitBlock на месте тела цикла: метка блока уже
+    # эмитирована вызывающим, паковый цикл продолжает код блока.
+    emit8(0x53)             # push rbx
+    emit8(0x56)             # push rsi
+    emit8(0x41)             # push r12
+    emit8(0x54)
+    emit8(0x41)             # push r14
+    emit8(0x56)
+    emit8(0x41)             # push r15
+    emit8(0x57)
+    # rA=r12, rB=rsi, rC=r14 (у r13/rbp в SIB нет mod=00-формы)
+    var ca: int = ssixColG[ssixAvA]
+    if ca != 0
+        emitMovReg(12, ca)
+    else
+        ssixLoadHiFromBP(12, ssixValOff(ssixAvA))
     end
+    var cb: int = ssixColG[ssixAvB]
+    if cb != 0
+        emitMovReg(6, cb)
+    else
+        ssixLoadHiFromBP(6, ssixValOff(ssixAvB))
+    end
+    var cc: int = ssixColG[ssixAvC]
+    if cc != 0
+        emitMovReg(14, cc)
+    else
+        ssixLoadHiFromBP(14, ssixValOff(ssixAvC))
+    end
+    var rA: int = 12
+    var rB: int = 6
+    var rC: int = 14
+    var rI: int = 15
     var n: int = ssixAvN
-    var rI: int = ssixAllocTmp()
-    if rI < 0
-        return 1
-    end
-    emitMovRegImm(rI, 0)
+    ssixMovHiImm(rI, 0)
     var lMain: int = newLabel()
     var lTail: int = newLabel()
     var lDone: int = newLabel()
     # главный packed-цикл: while rI < ((n/2)*2)-1: c[rI] = a[rI] op b[rI]; rI += 2
     emitLabel(lMain)
-    emitCmpImm8(rI, ((n / 2) * 2) - 1)
+    ssixCmpImm32(rI, ((n / 2) * 2) - 1)
     emitJccRaw(0x83, lTail)
     var x1: int = allocXmmReg()
     var x2: int = allocXmmReg()
@@ -1670,7 +1889,6 @@ func ssixEmitAvMap(fi: int) -> int
         if x2 >= 0
             freeXmmReg(x2)
         end
-        freeReg(rI)
         return 1
     end
     emitMovdquLoadQ(x1, rA, rI)
@@ -1690,51 +1908,54 @@ func ssixEmitAvMap(fi: int) -> int
     emitAddImm8(rI, 2)
     emitJmp(lMain)
     # скалярный хвост: while rI < n: c[rI] = a[rI] op b[rI]; rI += 1
-    # Операции с памятью напрямую — операнд [base + rI*8] — чтобы не держать
-    # во время аллокации лишний темп (регистры раскраски и спиллы — меньше).
     emitLabel(lTail)
-    emitCmpImm8(rI, n)
+    ssixCmpImm32(rI, n)
     emitJccRaw(0x83, lDone)
-    # rV1 = a[rI] — MOV rV1, [rA + rI*8]
-    var rV1: int = ssixAllocTmp()
-    if rV1 < 0
-        freeReg(rI)
-        return 1
-    end
-    emit8(0x48)
+    # rbx = a[rI] — mov rbx, [r12 + r15*8]
+    emit8(0x4B)
     emit8(0x8B)
-    emit8(0x04 | ((rV1 & 7) << 3))
-    emit8((3 << 6) | ((rI & 7) << 3) | (rA & 7))
-    # rV1 = rV1 op b[rI] — ADD/SUB/IMUL rV1, [rB + rI*8]
+    emit8(0x1C)
+    emit8(0xFC)
+    # rbx = rbx op b[rI] — ADD/SUB/IMUL rbx, [rsi + r15*8]
     if ssixAvCode == SSIR_ADD
-        emit8(0x48)
+        emit8(0x4A)
         emit8(0x03)
+        emit8(0x1C)
+        emit8(0xFE)
     else
         if ssixAvCode == SSIR_SUB
-            emit8(0x48)
+            emit8(0x4A)
             emit8(0x2B)
+            emit8(0x1C)
+            emit8(0xFE)
         else
-            emit8(0x48)
+            emit8(0x4A)
             emit8(0x0F)
             emit8(0xAF)
+            emit8(0x1C)
+            emit8(0xFE)
         end
     end
-    emit8(0x04 | ((rV1 & 7) << 3))
-    emit8((3 << 6) | ((rI & 7) << 3) | (rB & 7))
-    # [rC + rI*8] = rV1 — MOV [rC + rI*8], rV1
-    emit8(0x48)
+    # [r14 + r15*8] = rbx — mov [r14 + r15*8], rbx
+    emit8(0x4B)
     emit8(0x89)
-    emit8(0x04 | ((rV1 & 7) << 3))
-    emit8((3 << 6) | ((rI & 7) << 3) | (rC & 7))
-    freeReg(rV1)
+    emit8(0x1C)
+    emit8(0xFE)
     emitAddImm8(rI, 1)
     emitJmp(lTail)
     emitLabel(lDone)
+    emit8(0x41)             # pop r15
+    emit8(0x5F)
+    emit8(0x41)             # pop r14
+    emit8(0x5E)
+    emit8(0x41)             # pop r12
+    emit8(0x5C)
+    emit8(0x5E)             # pop rsi
+    emit8(0x5B)             # pop rbx
     # после AV-пути — выход из while
     if ssixAvExit != 0
         emitJmp(ssixLbl[ssixAvExit])
     end
-    freeReg(rI)
     return 0
 end
 
@@ -1806,18 +2027,11 @@ func ssixEmitFn(fi: int) -> int
         ssixLbl[bb] = newLabel()
         bl = bl + 1
     end
-    # Map-AV: ветка из тела цикла идёт в паковый цикл; тело цикла — пропускается.
-    if ssixAvSet == 1
-        ssixLbl[ssixAvBody] = ssixAvLbl
-        ssixSkipBlk[ssixAvBody] = 1
-    end
+    # Map-AV: тело векторизуемого цикла эмитится на своём месте (вместо
+    # обычных инструкций блока), чтобы аллокация регистров видела корректную
+    # точку программы и не отбирала регистры у ещё не сгенерированного кода.
     if ssixEmitBlock(ssirFnEntry[fi]) != 0
         return 1
-    end
-    if ssixAvSet == 1
-        if ssixEmitAvMap(fi) != 0
-            return 1
-        end
     end
     emitLabel(cgFuncEndLabel)
     if frameSize > 0
@@ -1840,10 +2054,12 @@ func ssixEmitFn(fi: int) -> int
 end
 
 func ssixEmitBlock(b: int) -> int
-    if ssixSkipBlk[b] == 1
-        return 0
-    end
     emitLabel(ssixLbl[b])
+    if ssixAvSet == 1
+        if b == ssixAvBody
+            return ssixEmitAvMap(ssixCurFn)
+        end
+    end
     var i: int = ssirBHead[b]
     var last: int = 0
     while i != 0
@@ -2641,12 +2857,14 @@ func ssixEmitPrintInt(r: int, fd: int, nl: int) -> int
     emit8(0x85)
     emit8(0xC0)
     emitJccRaw(0x8D, lblPos)
-    emit8(0xB0)
-    emit8(45)
+    # Сначала сохраняем значение: mov al,'-' портит младший байт rax,
+    # и если сохранить после, neg восстановит 0x...FF2D (=-211) вместо числа.
     emit8(0x48)
     emit8(0x89)
     emit8(0x04)
     emit8(0x24)
+    emit8(0xB0)
+    emit8(45)
     cgLinWriteOneByte(fd)
     emit8(0x48)
     emit8(0x8B)
