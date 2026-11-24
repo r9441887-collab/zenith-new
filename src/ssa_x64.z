@@ -1041,6 +1041,385 @@ func ssixOptDCE(fi: int) -> int
     return 0
 end
 
+# ===================== Оптимизация SSA: LICM (порт из C++ IRSSA licm) =====================
+# Hoist loop-invariant pure computations into the loop preheader.
+
+var ssixLInBody: [16384]int
+var ssirLQueue: [16384]int
+var ssixLInv: [262144]int
+var ssixLDefInBody: [262144]int
+var ssixLPre: int = 0
+var ssixLBodyH: int = 0
+var ssixLLatchB: int = 0
+var ssixLHoisted: int = 0
+
+func ssixIsHoistable(op: int, id: int) -> int
+    if op == SSIR_CONST
+        return 1
+    end
+    if op == SSIR_MOV
+        return 1
+    end
+    if op == SSIR_BIN
+        if id >= SSIR_ADD
+            if id <= SSIR_MUL
+                return 1
+            end
+        end
+        if id >= SSIR_AND
+            if id <= SSIR_SHR
+                return 1
+            end
+        end
+        return 0
+    end
+    if op == SSIR_UN
+        if id >= SSIR_NEG
+            if id <= SSIR_BNOT
+                return 1
+            end
+        end
+        return 0
+    end
+    if op == SSIR_CMP
+        if id >= SSIR_EQ
+            if id <= SSIR_GE
+                return 1
+            end
+        end
+        return 0
+    end
+    return 0
+end
+
+# Источник инвариантен, если он определён вне тела цикла либо уже признан
+# инвариантным (инструкция с инвариантными источниками).
+func ssixLSourcesInv(fi: int, ip: int) -> int
+    var ok: int = 1
+    var sv1: int = ssirA[ip]
+    var sv2: int = ssirB[ip]
+    if sv1 >= ssirFnVal0[fi]
+        if sv1 < ssirFnVal0[fi] + ssirFnValN[fi]
+            if ssixLDefInBody[sv1] == 1
+                if ssixLInv[sv1] == 0
+                    ok = 0
+                end
+            end
+        end
+    end
+    if sv2 >= ssirFnVal0[fi]
+        if sv2 < ssirFnVal0[fi] + ssirFnValN[fi]
+            if ssixLDefInBody[sv2] == 1
+                if ssixLInv[sv2] == 0
+                    ok = 0
+                end
+            end
+        end
+    end
+    return ok
+end
+
+func ssixLComputeBody(fi: int) -> int
+    var bi: int = 0
+    while bi < ssirFnBN[fi]
+        var bib: int = ssirFnB0[fi] + bi
+        ssixLInBody[bib] = 0
+        bi = bi + 1
+    end
+    var qh: int = 0
+    var qn: int = 0
+    ssirLQueue[qn] = ssixLLatchB
+    qn = qn + 1
+    ssixLInBody[ssixLLatchB] = 1
+    var bq: int = ssixLLatchB
+    while qh < qn
+        bq = ssirLQueue[qh]
+        qh = qh + 1
+        if bq != ssixLBodyH
+            var pk: int = 0
+            while pk < ssirBPredN[bq]
+                var pb: int = ssirBPred[bq * SSIR_MAX_PRED + pk]
+                if pb != ssixLBodyH
+                    if ssirBReach[pb] == 1
+                        if ssixLInBody[pb] == 0
+                            ssixLInBody[pb] = 1
+                            ssirLQueue[qn] = pb
+                            qn = qn + 1
+                        end
+                    end
+                end
+                pk = pk + 1
+            end
+        end
+    end
+    ssixLInBody[ssixLBodyH] = 1
+    return 0
+end
+
+# Вставка инструкции в конец блока, но перед терминатором: ssirEmit после
+# терминатора писать отказывается, а прехедер обычно им заканчивается.
+func ssixInsertPreTerm(blk: int, op: int, dst: int, a: int, bb: int, c: int, imm: int, id: int, tc: int) -> int
+    if ssirIN + 1 >= SSIR_MAX_INSTS
+        return 0
+    end
+    var p: int = ssirIN + 1
+    ssirIN = ssirIN + 1
+    ssirOp[p] = op
+    ssirDst[p] = dst
+    ssirA[p] = a
+    ssirB[p] = bb
+    ssirC[p] = c
+    ssirImm[p] = imm
+    ssirId[p] = id
+    ssirType[p] = tc
+    ssirBNext[p] = 0
+    var h: int = ssirBHead[blk]
+    if h == 0
+        ssirBHead[blk] = p
+        ssirBTail[blk] = p
+        return p
+    end
+    var prev: int = 0
+    var cur: int = h
+    var stop: int = 0
+    while stop == 0
+        var nx: int = ssirBNext[cur]
+        if nx == 0
+            stop = 1
+        else
+            prev = cur
+            cur = nx
+        end
+    end
+    var lastOp: int = ssirOp[cur]
+    if lastOp == SSIR_BR || lastOp == SSIR_BRZ || lastOp == SSIR_RET
+        if prev == 0
+            ssirBHead[blk] = p
+        else
+            ssirBNext[prev] = p
+        end
+        ssirBNext[p] = cur
+    else
+        ssirBNext[cur] = p
+        ssirBTail[blk] = p
+    end
+    return p
+end
+
+func ssixLOptOneLoop(fi: int) -> int
+    ssixLHoisted = 0
+    ssixLComputeBody(fi)
+    var preN2: int = 0
+    var preH: int = 0
+    var pk3: int = 0
+    while pk3 < ssirBPredN[ssixLBodyH]
+        var pb4: int = ssirBPred[ssixLBodyH * SSIR_MAX_PRED + pk3]
+        if ssirBReach[pb4] == 1
+            if ssixLInBody[pb4] == 0
+                preH = pb4
+                preN2 = preN2 + 1
+            end
+        end
+        pk3 = pk3 + 1
+    end
+    var doH: int = 0
+    if preN2 == 1
+        doH = 1
+    end
+    var changed: int = 1
+    var guard: int = 0
+    while changed == 1
+        if guard > 64
+            return ssixLHoisted
+        end
+        guard = guard + 1
+        changed = 0
+        var fk: int = 0
+        while fk < ssirFnValN[fi]
+            var fv: int = ssirFnVal0[fi] + fk
+            ssixLDefInBody[fv] = 0
+            ssixLInv[fv] = 0
+            fk = fk + 1
+        end
+        # все определения в теле цикла (включая phi) — не инвариантны по умолчанию
+        var fb2: int = 0
+        while fb2 < ssirFnBN[fi]
+            var bbb: int = ssirFnB0[fi] + fb2
+            if ssirBReach[bbb] == 1
+                if ssixLInBody[bbb] == 1
+                    var iM1: int = ssirBHead[bbb]
+                    while iM1 != 0
+                        if ssixDead[iM1] == 0
+                            var ddM1: int = ssirDst[iM1]
+                            if ddM1 >= ssirFnVal0[fi]
+                                if ddM1 < ssirFnVal0[fi] + ssirFnValN[fi]
+                                    ssixLDefInBody[ddM1] = 1
+                                end
+                            end
+                        end
+                        iM1 = ssirBNext[iM1]
+                    end
+                    var pqM1: int = ssirBPhiHead[bbb]
+                    while pqM1 >= 0
+                        var pdM1: int = ssirPhiDst[pqM1]
+                        if pdM1 >= ssirFnVal0[fi]
+                            if pdM1 < ssirFnVal0[fi] + ssirFnValN[fi]
+                                ssixLDefInBody[pdM1] = 1
+                            end
+                        end
+                        pqM1 = ssirPhiNext[pqM1]
+                    end
+                end
+            end
+            fb2 = fb2 + 1
+        end
+        # неподвижная точка инвариантности
+        var more: int = 1
+        var guard2: int = 0
+        while more == 1
+            if guard2 > 64
+                more = 0
+            end
+            guard2 = guard2 + 1
+            more = 0
+            var fb3: int = 0
+            while fb3 < ssirFnBN[fi]
+                var bbb3: int = ssirFnB0[fi] + fb3
+                if ssirBReach[bbb3] == 1
+                    if ssixLInBody[bbb3] == 1
+                        var iM2: int = ssirBHead[bbb3]
+                        while iM2 != 0
+                            if ssixDead[iM2] == 0
+                                if ssixIsHoistable(ssirOp[iM2], ssirId[iM2]) == 1
+                                    var ddM2: int = ssirDst[iM2]
+                                    if ddM2 >= ssirFnVal0[fi]
+                                        if ddM2 < ssirFnVal0[fi] + ssirFnValN[fi]
+                                            if ssixLInv[ddM2] == 0
+                                                if ssixLSourcesInv(fi, iM2) == 1
+                                                    ssixLInv[ddM2] = 1
+                                                    more = 1
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                            iM2 = ssirBNext[iM2]
+                        end
+                    end
+                end
+                fb3 = fb3 + 1
+            end
+        end
+        if doH == 1
+            # поднимаем ровно одну инструкцию за раунд; порядок вставки
+            # гарантирует, что зависимости окажутся раньше потребителей
+            var bb4: int = 0
+            var goH: int = 0
+            while bb4 < ssirFnBN[fi]
+                if goH == 0
+                    var bbb4: int = ssirFnB0[fi] + bb4
+                    if ssirBReach[bbb4] == 1
+                        if ssixLInBody[bbb4] == 1
+                            var iM3: int = ssirBHead[bbb4]
+                            while iM3 != 0
+                                if goH == 0
+                                    if ssixDead[iM3] == 0
+                                        if ssixIsHoistable(ssirOp[iM3], ssirId[iM3]) == 1
+                                            var ddM3: int = ssirDst[iM3]
+                                            if ddM3 >= ssirFnVal0[fi]
+                                                if ddM3 < ssirFnVal0[fi] + ssirFnValN[fi]
+                                                    if ssixLInv[ddM3] == 1
+                                                        if ssixLDefInBody[ddM3] == 1
+                                                            var readyM3: int = 1
+                                                            var s1M3: int = ssirA[iM3]
+                                                            if s1M3 >= ssirFnVal0[fi]
+                                                                if s1M3 < ssirFnVal0[fi] + ssirFnValN[fi]
+                                                                    if ssixLDefInBody[s1M3] == 1
+                                                                        readyM3 = 0
+                                                                    end
+                                                                end
+                                                            end
+                                                            var s2M3: int = ssirB[iM3]
+                                                            if s2M3 >= ssirFnVal0[fi]
+                                                                if s2M3 < ssirFnVal0[fi] + ssirFnValN[fi]
+                                                                    if ssixLDefInBody[s2M3] == 1
+                                                                        readyM3 = 0
+                                                                    end
+                                                                end
+                                                            end
+                                                            if readyM3 == 1
+                                                                var topM3: int = ssirOp[iM3]
+                                                                if topM3 == SSIR_CONST
+                                                                    ssixInsertPreTerm(preH, SSIR_CONST, ddM3, 0, 0, 0, ssirImm[iM3], 0, ssirType[iM3])
+                                                                else
+                                                                    if topM3 == SSIR_MOV
+                                                                        ssixInsertPreTerm(preH, SSIR_MOV, ddM3, ssirA[iM3], 0, 0, 0, 0, ssirRVType[ddM3])
+                                                                    else
+                                                                        if topM3 == SSIR_BIN
+                                                                            ssixInsertPreTerm(preH, SSIR_BIN, ddM3, ssirA[iM3], ssirB[iM3], 0, 0, ssirId[iM3], ssirType[iM3])
+                                                                        else
+                                                                            if topM3 == SSIR_UN
+                                                                                ssixInsertPreTerm(preH, SSIR_UN, ddM3, ssirA[iM3], 0, 0, 0, ssirId[iM3], ssirType[iM3])
+                                                                            else
+                                                                                ssixInsertPreTerm(preH, SSIR_CMP, ddM3, ssirA[iM3], ssirB[iM3], 0, 0, ssirId[iM3], ssirType[iM3])
+                                                                            end
+                                                                        end
+                                                                    end
+                                                                end
+                                                                ssixDead[iM3] = 1
+                                                                ssixLHoisted = ssixLHoisted + 1
+                                                                goH = 1
+                                                                changed = 1
+                                                            end
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                                iM3 = ssirBNext[iM3]
+                            end
+                        end
+                    end
+                    bb4 = bb4 + 1
+                end
+            end
+        end
+    end
+    return ssixLHoisted
+end
+
+func ssixOptLICM(fi: int) -> int
+    var any: int = 0
+    var l: int = 0
+    while l < ssirFnBN[fi]
+        var fbb: int = ssirFnB0[fi] + l
+        if ssirBReach[fbb] == 1
+            if fbb != ssirFnEntry[fi]
+                var fs: int = 0
+                while fs < ssirBSuccN[fbb]
+                    var tsb: int = ssirBSucc[fbb * SSIR_MAX_PRED + fs]
+                    if tsb != fbb
+                        if ssixDomBlock(tsb, fbb) == 1
+                            ssixLLatchB = fbb
+                            ssixLBodyH = tsb
+                            var ho: int = ssixLOptOneLoop(fi)
+                            if ho > 0
+                                any = 1
+                            end
+                        end
+                    end
+                    fs = fs + 1
+                end
+            end
+        end
+        l = l + 1
+    end
+    return any
+end
+
 func ssixArrElemSize(elemTC: int) -> int
     if elemTC == SSIR_T_BOOL
         return 4
@@ -1369,6 +1748,8 @@ func ssixEmitFn(fi: int) -> int
     ssixOptBranchFold(fi)
     ssixOptGVN(fi)
     ssixOptMemCSE(fi)
+    ssixOptDCE(fi)
+    ssixOptLICM(fi)
     ssixOptDCE(fi)
     ssixColPass(fi)
     ssixAvMapDetect(fi)
