@@ -1,0 +1,720 @@
+# src/zextract.z — tar.gz-экстрактор для zpm (п.6 списка багов zpm:
+# скачанный .tar.gz раньше НЕ распаковывался вообще — `use` ищет исходники
+# в .zenpkg/packages/<pkg>/[src], а они лежали внутри <repo>-<tag>/ архива).
+#
+# Слои: gzip (RFC1952 — заголовок/флаги/трейлер), DEFLATE (RFC1951 —
+# inflate: stored/fixed/dynamic блоки), ustar (заголовки по 512 байт).
+# Всё на poke/peek/sys + alloc/zGrow — без внешних библиотек.
+#
+# Подключается одним `use ../src/zextract` в src/main.z: там же подключены
+# zio (sys*/zMkdir/zWriteFile/zReadFileQuiet/zGrow) и строковые хелперы
+# main.z (sSet и пр.). Дублировать их здесь нельзя — диамантровый use даёт
+# "Duplicate function".
+
+# ---- состояние inflate (на время одного вызова) ----
+var zxSrc: int = 0          # сжатые данные
+var zxSrcN: int = 0         # их длина
+var zxPos: int = 0          # текущий байт источника
+var zxBitBuf: int = 0       # битовый буфер (LSB-first, RFC1951 3.1.1)
+var zxBitN: int = 0         # сколько бит в буфере
+var zxErr: int = 0          # чтение за концом данных
+var zxOut: int = 0          # распакованные данные
+var zxOutN: int = 0         # их длина
+var zxOutCap: int = 0       # ёмкость zxOut
+
+# ---- канонические деревья Гаффмана: 3 слота (0 — lit/len, 1 — dist,
+# 2 — длины кодов длины) ----
+var zxCnt: [48]int          # по 16: число кодов каждой длины
+var zxFirst: [48]int        # первый код каждой длины
+var zxOffs: [48]int         # смещение первого символа каждой длины
+var zxSyms: [864]int        # по 288: символы в порядке (длина, символ)
+
+# ---- черновые буферы ----
+var zxPath: [4096]int       # относительный путь текущей записи тар
+var zxFull: [4096]int       # destDir + "/" + путь
+var zxTopBuf: [128]int      # верхний каталог архива ("repo-tag/")
+var zxLensA: [320]int       # длины lit+dist одного блока (288 + 32)
+var zxCLens: [19]int        # длины кодов длины (динамический блок)
+
+# ===================== DEFLATE (RFC1951) =====================
+
+# следующий бит (LSB-first); при чтении за концом — zxErr
+func zxGetBit() -> int
+    if zxBitN == 0
+        if zxPos >= zxSrcN
+            zxErr = 1
+            return 0
+        end
+        zxBitBuf = peek8(zxSrc + zxPos)
+        zxPos = zxPos + 1
+        zxBitN = 8
+    end
+    var b: int = zxBitBuf & 1
+    zxBitBuf = zxBitBuf >> 1
+    zxBitN = zxBitN - 1
+    return b
+end
+
+# n бит, первый бит — младший (негаффмановы поля, RFC1951 3.1.1)
+func zxGetBits(n: int) -> int
+    var v: int = 0
+    var m: int = 1
+    var i: int = 0
+    while i < n
+        v = v + zxGetBit() * m
+        m = m * 2
+        i = i + 1
+    end
+    if zxErr != 0
+        return 0
+    end
+    return v
+end
+
+# байтовый буфер результата (удвоение при переполнении; zGrow освобождает
+# старый блок — бамп-хип держит 64 МиБ)
+func zxPut(b: int) -> int
+    if zxOutN >= zxOutCap
+        zxOutCap = zxOutCap * 2
+        zxOut = zGrow(zxOut, zxOutN, zxOutCap)
+    end
+    poke8(zxOut + zxOutN, b)
+    zxOutN = zxOutN + 1
+    return 0
+end
+
+# каноническое дерево Гаффмана из lens[0..n) в слот t. 0 — ошибка (длина > 15)
+func zxTreeBuild(lens: int, n: int, t: int) -> int
+    # глобал-массив ТОЛЬКО через & (без него — 0/элемент[0]), а &arr + k —
+    # арифметика по ЭЛЕМЕНТАМ, поэтому слот считаем в байтах отдельно
+    var cnt: int = &zxCnt
+    var fir: int = &zxFirst
+    var ofs: int = &zxOffs
+    var syms: int = &zxSyms
+    cnt = cnt + t * 64         # слот: 16 int = 64 байт
+    fir = fir + t * 64
+    ofs = ofs + t * 64
+    syms = syms + t * 1152     # слот: 288 int = 1152 байт
+    var i: int = 0
+    while i < 16
+        poke32(cnt + i * 4, 0)
+        i = i + 1
+    end
+    i = 0
+    while i < n
+        var l: int = peek8(lens + i)
+        if l > 15
+            return 0
+        end
+        poke32(cnt + l * 4, peek32(cnt + l * 4) + 1)
+        i = i + 1
+    end
+    # первый код каждой длины (RFC1951 3.2.2)
+    var code: int = 0
+    var prev: int = 0
+    i = 1
+    while i <= 15
+        code = (code + prev) * 2
+        poke32(fir + i * 4, code)
+        prev = peek32(cnt + i * 4)
+        i = i + 1
+    end
+    # символы каждой длины — в порядке кода (= порядок возрастания символа)
+    var acc: int = 0
+    i = 1
+    while i <= 15
+        poke32(ofs + i * 4, acc)
+        acc = acc + peek32(cnt + i * 4)
+        i = i + 1
+    end
+    i = 1
+    while i <= 15
+        var base: int = peek32(ofs + i * 4)
+        var c: int = 0
+        var j: int = 0
+        while j < n
+            if peek8(lens + j) == i
+                poke32(syms + (base + c) * 4, j)
+                c = c + 1
+            end
+            j = j + 1
+        end
+        i = i + 1
+    end
+    return 1
+end
+
+# один символ из дерева t; -1 — битые данные
+func zxTreeDecode(t: int) -> int
+    var cnt: int = &zxCnt
+    var fir: int = &zxFirst
+    var ofs: int = &zxOffs
+    var syms: int = &zxSyms
+    cnt = cnt + t * 64
+    fir = fir + t * 64
+    ofs = ofs + t * 64
+    syms = syms + t * 1152
+    var code: int = 0
+    var l: int = 1
+    while l <= 15
+        code = code * 2 + zxGetBit()
+        if zxErr != 0
+            return -1
+        end
+        var c: int = peek32(cnt + l * 4)
+        if c > 0
+            var f: int = peek32(fir + l * 4)
+            if code >= f && code < f + c
+                return peek32(syms + (peek32(ofs + l * 4) + code - f) * 4)
+            end
+        end
+        l = l + 1
+    end
+    return -1
+end
+
+# фиксированные деревья (RFC1951 3.2.6) в слоты 0/1. 0 — ошибка
+func zxTreeFixed() -> int
+    var lens: int = &zxLensA
+    var i: int = 0
+    while i < 144
+        poke8(lens + i, 8)
+        i = i + 1
+    end
+    while i < 256
+        poke8(lens + i, 9)
+        i = i + 1
+    end
+    while i < 280
+        poke8(lens + i, 7)
+        i = i + 1
+    end
+    while i < 288
+        poke8(lens + i, 8)
+        i = i + 1
+    end
+    i = 0
+    while i < 32
+        poke8(lens + 288 + i, 5)
+        i = i + 1
+    end
+    if zxTreeBuild(lens, 288, 0) == 0
+        return 0
+    end
+    if zxTreeBuild(lens + 288, 32, 1) == 0
+        return 0
+    end
+    return 1
+end
+
+# динамические деревья из потока (RFC1951 3.2.7). 0 — ошибка
+func zxTreeDynamic() -> int
+    var hlit: int = zxGetBits(5) + 257
+    var hdist: int = zxGetBits(5) + 1
+    var hclen: int = zxGetBits(4) + 4
+    if zxErr != 0
+        return 0
+    end
+    # порядок длин кодов длины: 16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15
+    # в байтах (значение + 48): 16='@' 17='A' 18='B' 3='3' 13='=' 15='?' 0='0' ...
+    var ord: int = "@AB08796:5;4<3=2>1?"
+    var cl: int = &zxCLens
+    var i: int = 0
+    while i < 19
+        poke8(cl + i, 0)
+        i = i + 1
+    end
+    i = 0
+    while i < hclen
+        poke8(cl + (peek8(ord + i) - 48), zxGetBits(3))
+        i = i + 1
+    end
+    if zxErr != 0
+        return 0
+    end
+    if zxTreeBuild(cl, 19, 2) == 0
+        return 0
+    end
+    var lens: int = &zxLensA
+    var nlit: int = 0
+    var total: int = hlit + hdist
+    while nlit < total
+        var s: int = zxTreeDecode(2)
+        if s < 0
+            return 0
+        end
+        if s < 16
+            poke8(lens + nlit, s)
+            nlit = nlit + 1
+        else
+            var v: int = 0
+            var rep: int = 0
+            if s == 16
+                if nlit == 0
+                    return 0
+                end
+                v = peek8(lens + nlit - 1)
+                rep = zxGetBits(2) + 3
+            else
+                if s == 17
+                    rep = zxGetBits(3) + 3
+                else
+                    if s == 18
+                        rep = zxGetBits(7) + 11
+                    else
+                        return 0
+                    end
+                end
+            end
+            if nlit + rep > total
+                return 0
+            end
+            var r: int = 0
+            while r < rep
+                poke8(lens + nlit, v)
+                nlit = nlit + 1
+                r = r + 1
+            end
+        end
+    end
+    if zxErr != 0
+        return 0
+    end
+    if zxTreeBuild(lens, hlit, 0) == 0
+        return 0
+    end
+    if zxTreeBuild(lens + hlit, hdist, 1) == 0
+        return 0
+    end
+    return 1
+end
+
+# DEFLATE-поток src[0..n) -> zxOut/zxOutN. 1 — ок, 0 — ошибка
+func zxInflate(src: int, n: int) -> int
+    zxSrc = src
+    zxSrcN = n
+    zxPos = 0
+    zxBitBuf = 0
+    zxBitN = 0
+    zxErr = 0
+    zxOutN = 0
+    if zxOutCap == 0
+        zxOutCap = 131072
+        zxOut = alloc(zxOutCap)
+    end
+    var done: int = 0
+    while done == 0
+        var final: int = zxGetBit()
+        var typ: int = zxGetBits(2)
+        if zxErr != 0
+            return 0
+        end
+        if typ == 0
+            # несжатый блок: выравнивание + len и ~len (RFC1951 3.2.4)
+            zxBitN = 0
+            zxBitBuf = 0
+            if zxPos + 4 > zxSrcN
+                return 0
+            end
+            var ln: int = peek8(src + zxPos) + peek8(src + zxPos + 1) * 256
+            var nl: int = peek8(src + zxPos + 2) + peek8(src + zxPos + 3) * 256
+            zxPos = zxPos + 4
+            if nl != 65535 - ln
+                return 0
+            end
+            if zxPos + ln > zxSrcN
+                return 0
+            end
+            var i: int = 0
+            while i < ln
+                zxPut(peek8(src + zxPos + i))
+                i = i + 1
+            end
+            zxPos = zxPos + ln
+        else
+            var ok: int = 0
+            if typ == 1
+                if zxTreeFixed() == 1
+                    ok = 1
+                end
+            else
+                if typ == 2
+                    if zxTreeDynamic() == 1
+                        ok = 1
+                    end
+                end
+            end
+            if ok == 0
+                return 0
+            end
+            # символы блока
+            var bdone: int = 0
+            while bdone == 0
+                var sym: int = zxTreeDecode(0)
+                if sym < 0
+                    return 0
+                end
+                if sym < 256
+                    zxPut(sym)
+                else
+                    if sym == 256
+                        bdone = 1
+                    else
+                        if sym > 285
+                            return 0
+                        end
+                        # длина (RFC1951 3.2.5): база + доп-биты
+                        var ii: int = sym - 257
+                        var lb: int = 3
+                        var le: int = 0
+                        if ii < 8
+                            lb = 3 + ii
+                        else
+                            if ii == 28
+                                lb = 258
+                            else
+                                var g: int = (ii - 8) / 4
+                                lb = (1 << (g + 3)) + 3 + ((ii - 8) % 4) * (1 << (g + 1))
+                                le = g + 1
+                            end
+                        end
+                        var length: int = lb + zxGetBits(le)
+                        # расстояние
+                        var ds: int = zxTreeDecode(1)
+                        if ds < 0 || ds > 29
+                            return 0
+                        end
+                        var db: int = 1
+                        var de: int = 0
+                        if ds >= 4
+                            var e: int = (ds >> 1) - 1
+                            db = (1 << (e + 1)) + 1 + ((ds & 1) << e)
+                            de = e
+                        else
+                            db = ds + 1
+                        end
+                        var dist: int = db + zxGetBits(de)
+                        if zxErr != 0 || dist > zxOutN
+                            return 0
+                        end
+                        var fpos: int = zxOutN - dist
+                        var k: int = 0
+                        while k < length
+                            zxPut(peek8(zxOut + fpos))
+                            fpos = fpos + 1
+                            k = k + 1
+                        end
+                    end
+                end
+            end
+        end
+        if final == 1
+            done = 1
+        end
+    end
+    if zxErr != 0
+        return 0
+    end
+    return 1
+end
+
+# ===================== gzip (RFC1952) =====================
+
+# gzip src[0..n) -> zxOut/zxOutN. 1 — ок, 0 — ошибка
+func zxGunzip(src: int, n: int) -> int
+    if n < 18
+        return 0
+    end
+    # магия 1f 8b, метод 8 (deflate)
+    if peek8(src) != 31 || peek8(src + 1) != 139 || peek8(src + 2) != 8
+        return 0
+    end
+    var flg: int = peek8(src + 3)
+    var p: int = 10
+    if (flg & 4) != 0
+        # FEXTRA
+        if p + 2 > n
+            return 0
+        end
+        var xlen: int = peek8(src + p) + peek8(src + p + 1) * 256
+        p = p + 2 + xlen
+    end
+    if (flg & 8) != 0
+        # FNAME (имя источника)
+        while p < n && peek8(src + p) != 0
+            p = p + 1
+        end
+        p = p + 1
+    end
+    if (flg & 16) != 0
+        # FCOMMENT
+        while p < n && peek8(src + p) != 0
+            p = p + 1
+        end
+        p = p + 1
+    end
+    if (flg & 2) != 0
+        # FHCRC
+        p = p + 2
+    end
+    # трейлер: CRC32 (4) + ISIZE (4) — inflate берёт всё до него
+    if p + 8 > n
+        return 0
+    end
+    if zxInflate(src + p, n - p - 8) == 0
+        return 0
+    end
+    # ISIZE = размер % 2^32 — доборная проверка обрезанной загрузки
+    if (zxOutN & 4294967295) != peek32(src + n - 4)
+        return 0
+    end
+    return 1
+end
+
+# ===================== ustar =====================
+
+# восьмеричное поле n байт (size и пр.); -1 — не восьмёрка/GNU base-256
+func zxOct(p: int, n: int) -> int
+    var i: int = 0
+    while i < n
+        if peek8(p + i) == 32
+            i = i + 1
+        else
+            break
+        end
+    end
+    if i >= n
+        return 0
+    end
+    if peek8(p + i) == 0
+        return 0
+    end
+    if peek8(p + i) > 127
+        return -1
+    end
+    var v: int = 0
+    var got: int = 0
+    while i < n
+        var c: int = peek8(p + i)
+        if c < 48 || c > 57
+            if got == 0
+                return -1
+            end
+            return v
+        end
+        v = v * 8 + (c - 48)
+        got = 1
+        i = i + 1
+    end
+    if got == 0
+        return -1
+    end
+    return v
+end
+
+# добавить в dst не больше max байт из тар-поля (NUL-терминировано или ровно max)
+func zxAddField(dst: int, src: int, max: int) -> int
+    var i: int = 0
+    while i < max
+        var c: int = peek8(src + i)
+        if c == 0
+            return dst
+        end
+        sAddChar(dst, c)
+        i = i + 1
+    end
+    return dst
+end
+
+# есть ли '/' в поле name[0..100) (поле может быть без NUL при длине 100)
+func zxHasSlash(p: int) -> int
+    var i: int = 0
+    while i < 100
+        var c: int = peek8(p + i)
+        if c == 0
+            return 0
+        end
+        if c == 47
+            return 1
+        end
+        i = i + 1
+    end
+    return 0
+end
+
+# начинается ли p с первых k байт pre
+func zxStartsWithN(p: int, pre: int, k: int) -> int
+    var i: int = 0
+    while i < k
+        if peek8(p + i) != peek8(pre + i)
+            return 0
+        end
+        i = i + 1
+    end
+    return 1
+end
+
+# небезопасный относительный путь: абсолютный или с ".."-компонентом
+func zxUnsafe(p: int) -> int
+    if peek8(p) == 47
+        return 1
+    end
+    var i: int = 0
+    while peek8(p + i) != 0
+        if peek8(p + i) == 46 && peek8(p + i + 1) == 46
+            if i == 0 || peek8(p + i - 1) == 47
+                var c: int = peek8(p + i + 2)
+                if c == 47 || c == 0
+                    return 1
+                end
+            end
+        end
+        i = i + 1
+    end
+    return 0
+end
+
+# destDir + "/" + rel в zxFull; указатель на zxFull
+func zxJoin(destDir: int, rel: int) -> int
+    sSet(&zxFull, destDir)
+    sAddChar(&zxFull, 47)
+    sAdd(&zxFull, rel)
+    return &zxFull
+end
+
+# создать родительский каталог пути (всё до последнего '/')
+func zxMkParent(path: int) -> int
+    var i: int = mSLen(path)
+    while i > 0
+        i = i - 1
+        if peek8(path + i) == 47
+            if i > 0
+                poke8(path + i, 0)
+                zMkdir(path)
+                poke8(path + i, 47)
+            end
+            return 0
+        end
+    end
+    return 0
+end
+
+# ustar-тар data[0..n) -> файлы в destDir. Верхний каталог архива
+# (<repo>-<tag>/) снимается — содержимое лежит прямо в destDir, откуда его
+# берут корни use (.zenpkg/packages/<pkg> и .../src).
+# 1 — ок, 0 — ошибка (нет заголовков / битый размер / небезопасный путь)
+func zxUntar(data: int, n: int, destDir: int) -> int
+    # верхний каталог: первый компонент первого пути с '/'. Заголовки без '/'
+    # (pax_global_header и т.п.) пропускаем, отступая на данные записи.
+    sSet(&zxTopBuf, "")
+    var scan: int = 0
+    while scan + 512 <= n && mSLen(&zxTopBuf) == 0
+        var nm: int = data + scan
+        var k: int = 0
+        var hit: int = -1
+        while k < 100
+            var c: int = peek8(nm + k)
+            if c == 0
+                k = 100
+            else
+                if c == 47
+                    hit = k
+                    k = 100
+                else
+                    k = k + 1
+                end
+            end
+        end
+        if hit > 0
+            sAddRange(&zxTopBuf, nm, 0, hit + 1)
+        else
+            var sz: int = zxOct(nm + 124, 12)
+            if sz < 0
+                scan = n
+            else
+                scan = scan + 512 + ((sz + 511) / 512) * 512
+            end
+        end
+    end
+    var top: int = mSLen(&zxTopBuf)
+    var off: int = 0
+    var files: int = 0
+    while off + 512 <= n
+        if peek8(data + off) == 0
+            break
+        end
+        var size: int = zxOct(data + off + 124, 12)
+        if size < 0 || off + 512 + size > n
+            return 0
+        end
+        var typ: int = peek8(data + off + 156)
+        # путь из полей ustar: name (+ префикс, когда '/' в name нет)
+        sSet(&zxPath, "")
+        if zxHasSlash(data + off) == 0 && peek8(data + off + 345) != 0
+            zxAddField(&zxPath, data + off + 345, 155)
+            sAddChar(&zxPath, 47)
+        end
+        zxAddField(&zxPath, data + off, 100)
+        var rel: int = &zxPath
+        # снять верхний каталог, если путь под ним
+        if top > 0 && mSLen(rel) >= top && zxStartsWithN(rel, &zxTopBuf, top) == 1
+            sSet(rel, rel + top)
+        end
+        if mSLen(rel) > 0 && zxUnsafe(rel) == 0
+            var isDir: int = 0
+            var isFile: int = 0
+            if typ == 53
+                isDir = 1
+            end
+            if typ == 48 || typ == 0
+                isFile = 1
+            end
+            # имя с завершающим '/' — каталог
+            var rl: int = mSLen(rel)
+            if rl > 0 && peek8(rel + rl - 1) == 47
+                isDir = 1
+                isFile = 0
+                poke8(rel + rl - 1, 0)
+            end
+            var full: int = zxJoin(destDir, rel)
+            if isDir == 1
+                zMkdir(full)
+            else
+                if isFile == 1
+                    zxMkParent(full)
+                    if zWriteFile(full, data + off + 512, size) != 0
+                        return 0
+                    end
+                    files = files + 1
+                end
+                # прочие типы (симлинки '2', pax 'x'/'g', GNU 'L'/'K') —
+                # пропускаем: содержимое записи уходит вместе со сдвигом off
+            end
+        end
+        off = off + 512 + ((size + 511) / 512) * 512
+    end
+    # мусорный/пустой вход не должен выглядеть успехом
+    if files == 0
+        return 0
+    end
+    return 1
+end
+
+# распаковать tar.gz-файл в destDir (п.6). 1 — ок, 0 — ошибка
+func zxExtractTarGz(path: int, destDir: int) -> int
+    var n: int = 0
+    var buf: int = zReadFileQuiet(path, &n)
+    if n < 18
+        return 0
+    end
+    if zxGunzip(buf, n) == 0
+        return 0
+    end
+    if zxOutN < 512
+        return 0
+    end
+    if zxUntar(zxOut, zxOutN, destDir) == 0
+        return 0
+    end
+    return 1
+end

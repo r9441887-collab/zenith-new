@@ -9543,6 +9543,17 @@ func cgEmitFunction(fid: int) -> int
         frameSize = 0
     end
 
+    # Выравнивание стека на 16 (ABI): push rbx эмитируется только при
+    # hasLocals, а cgFrameSize всегда ≡8 (mod16). С push rbx (push rbp+push rbx
+    # = -16) это даёт rsp%16==0; БЕЗ push rbx (параметры есть, локальных нет)
+    # после push rbp rsp%16==0, и sub rsp,(≡8) оставляет rsp%16==8 — тогда
+    # SSE movaps в спиллах (spillRegs / встроенные http_*) падает с SIGSEGV.
+    # Такой кадр округляем до кратного 16 (эпилог ниже использует тот же
+    # frameSize — add rsp симметрично).
+    if hasLocals == 0 && frameSize > 0 && frameSize % 16 != 0
+        frameSize = frameSize + (16 - frameSize % 16)
+    end
+
     # ---- prologue: push rbp; push rbx (если есть локальные); mov rbp,rsp; sub rsp,frameSize ----
     emit8(0x55)
     if hasLocals > 0
@@ -17401,7 +17412,15 @@ func cgTryVectorizeFor(s: int) -> int
     if cgTag(val) != N_BINARY
         return 0
     end
-    if cgStrIs(cgF(val, 2), "+") == 0
+    var vop: int = 0
+    if cgStrIs(cgF(val, 2), "+") == 1
+        vop = 1
+    else if cgStrIs(cgF(val, 2), "-") == 1
+        vop = 2
+    else if cgStrIs(cgF(val, 2), "*") == 1
+        vop = 3
+    end
+    if vop == 0
         return 0
     end
     var la: int = cgF(val, 0)
@@ -17500,7 +17519,13 @@ func cgTryVectorizeFor(s: int) -> int
     # movdqu xmm0,[a+i*4]; movdqu xmm1,[b+i*4]; paddd; movdqu [c+i*4]
     emitMovdquLoadQ(0, baseA, iv)
     emitMovdquLoadQ(1, baseB, iv)
-    emitPaddq(0, 1)
+    if vop == 1
+        emitPaddq(0, 1)
+    else if vop == 2
+        emitPsubq(0, 1)
+    else
+        emitPmuld(0, 1)
+    end
     emitMovdquStoreQ(baseC, iv, 0)
     freeReg(baseA)
     freeReg(baseB)
