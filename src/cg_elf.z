@@ -1398,10 +1398,25 @@ func cgEmitLinuxEntryPoint()
         emit32(0)
     end
 
-    # exit status is always 0 here; set rdi before either path, since
-    # cgEmitLinuxExitViaLibc() reads it.
-    emit8(0x31)
-    emit8(0xFF)
+    # main()'s return value becomes the process exit status (parity with
+    # codegen_arm64.cpp:3154): when the entry function returns a value, pass it
+    # through in rdi (read by cgEmitLinuxExitViaLibc() / the raw exit_group),
+    # else fall back to a clean 0. Previously this was a hardcoded `xor edi, edi`,
+    # so a `return 1` in main never reached the process exit status.
+    var entryRet: int = cgFuncRetType(entry)
+    var entryHasRet: int = 0
+    if entryRet != 0 && cgTk(entryRet) != TK_VOID
+        entryHasRet = 1
+    end
+    if entryHasRet
+        # mov edi, eax   (return value of entry -> exit status)
+        emit8(0x89)
+        emit8(0xC7)
+    else
+        # xor edi, edi
+        emit8(0x31)
+        emit8(0xFF)
+    end
     if cgEmitLinuxExitViaLibc() == 0
         emit8(0xB8)
         emit32(231)

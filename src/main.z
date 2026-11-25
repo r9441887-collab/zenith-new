@@ -1219,14 +1219,31 @@ func zIsGzip(path: int) -> int
 end
 
 # установлен ли пакет: tar.gz (с gzip-магией) или распакованный каталог
-# (main.cpp:754)
-func ztHasPackageInstalled(pkgId: int, version: int) -> int
+# (main.cpp:754). version=="latest" сначала резолвится в реальный тег
+# релиза (Releases API) — файл при этом сохраняется/проверяется по нему же:
+# иначе «latest» всегда смотрел один и тот же фиксированный "<pkg>-latest.tar.gz"
+# и автоматическое обновление не срабатывало.
+func ztHasPackageInstalled(pkgId: int, version: int, owner: int) -> int
+    var v: int = version
+    if sEq(version, "latest") == 1
+        var tb: int = alloc(256)
+        var ow: int = owner
+        if ow == 0 || mSLen(ow) == 0
+            ow = "id"
+        end
+        if ztResolveLatestTag(ow, pkgId, tb) == 1
+            v = tb
+        else
+            # релиза нет / нет сети — считаем пакет неустановленным
+            return 0
+        end
+    end
     var dir: int = ztPkgDirPath(pkgId)
     sSet(&gPkgOut, dir)
     sAdd(&gPkgOut, "/")
     sAdd(&gPkgOut, pkgId)
     sAdd(&gPkgOut, "-")
-    sAdd(&gPkgOut, version)
+    sAdd(&gPkgOut, v)
     sAdd(&gPkgOut, ".tar.gz")
     if zExists(&gPkgOut) == 1 && zIsGzip(&gPkgOut) == 1
         return 1
@@ -1338,13 +1355,11 @@ func ztDownloadPackage(pkgId: int, version: int, owner: int) -> int
     sAdd(&gPkgUrl, "/archive/refs/tags/")
     sAdd(&gPkgUrl, tag)
     sAdd(&gPkgUrl, ".tar.gz")
-    # файл называем по ЗАПРОШЕННОЙ версии ("latest"), чтобы повторный
-    # ztHasPackageInstalled(pkgId,"latest") его находил
     sSet(&gPkgOut, dir)
     sAdd(&gPkgOut, "/")
     sAdd(&gPkgOut, pkgId)
     sAdd(&gPkgOut, "-")
-    sAdd(&gPkgOut, version)
+    sAdd(&gPkgOut, tag)
     sAdd(&gPkgOut, ".tar.gz")
     # строка — побайтово как в main.cpp
     sSet(&gMsg, "zpm: downloading ")
@@ -1572,6 +1587,147 @@ end
 
 # zpm package manager: zenith pkg [list] [install <id>[@version]]
 # (как cmdPkg в main.cpp:803)
+# ztSaveWorkspaceDep (п.7 --save): добавляет <spec> (id[@ver]) в секцию
+# [deps] workspace.zen и сохраняет файл обратно. Спека уже есть в секции —
+# просто возвращаем 0 (idempotent). Возврат: 0 = ок, 1 = ошибка.
+func ztSaveWorkspaceDep(spec: int) -> int
+    var wsPath: int = zCwdStr()
+    sSet(&gTmp, wsPath)
+    sAdd(&gTmp, "/workspace.zen")
+    var wlen: int = 0
+    var wf: int = zReadFileQuiet(&gTmp, &wlen)
+    if wlen <= 0
+        return 1
+    end
+    var slen: int = mSLen(spec)
+    var pos: int = 0
+    var inDeps: int = 0
+    var sawDeps: int = 0
+    var insertPos: int = wlen
+    var found: int = 0
+    while pos < wlen
+        var e: int = pos
+        while e < wlen && peek8(wf + e) != 10
+            e = e + 1
+        end
+        var st: int = pos
+        while st < e && (peek8(wf + st) == 32 || peek8(wf + st) == 9 || peek8(wf + st) == 13)
+            st = st + 1
+        end
+        var en: int = e
+        while en > st && (peek8(wf + en - 1) == 32 || peek8(wf + en - 1) == 9 || peek8(wf + en - 1) == 13)
+            en = en - 1
+        end
+        var tl: int = en - st
+        var isHdr: int = 0
+        var isDeps: int = 0
+        if tl > 0
+            if peek8(wf + st) == 91
+                isHdr = 1
+                if tl == 6
+                    if peek8(wf + st) == 91 && peek8(wf + st + 1) == 100 && peek8(wf + st + 2) == 101 && peek8(wf + st + 3) == 112 && peek8(wf + st + 4) == 115 && peek8(wf + st + 5) == 93
+                        isDeps = 1
+                    end
+                end
+            end
+        end
+        if isHdr == 1
+            if inDeps == 1
+                insertPos = pos
+            end
+            inDeps = isDeps
+            if isDeps == 1
+                sawDeps = 1
+            end
+        end
+        if inDeps == 1 && isHdr == 0
+            var eq: int = 1
+            var kk: int = 0
+            if tl == slen
+                while kk < slen
+                    if peek8(wf + st + kk) != peek8(spec + kk)
+                        eq = 0
+                    end
+                    kk = kk + 1
+                end
+            else
+                eq = 0
+            end
+            if eq == 1
+                found = 1
+            end
+        end
+        if e < wlen
+            pos = e + 1
+        else
+            pos = wlen
+        end
+    end
+    if found == 1
+        return 0
+    end
+    # текст вставляемой строки: при первом сохранении — с заголовком [deps]
+    var textBuf: int = alloc(32 + slen)
+    var textN: int = 0
+    if sawDeps == 0
+        poke8(textBuf + textN, 91)
+        textN = textN + 1
+        poke8(textBuf + textN, 100)
+        textN = textN + 1
+        poke8(textBuf + textN, 101)
+        textN = textN + 1
+        poke8(textBuf + textN, 112)
+        textN = textN + 1
+        poke8(textBuf + textN, 115)
+        textN = textN + 1
+        poke8(textBuf + textN, 93)
+        textN = textN + 1
+        poke8(textBuf + textN, 10)
+        textN = textN + 1
+        var jj: int = 0
+        while jj < slen
+            poke8(textBuf + textN, peek8(spec + jj))
+            textN = textN + 1
+            jj = jj + 1
+        end
+        poke8(textBuf + textN, 10)
+        textN = textN + 1
+    else
+        var jj2: int = 0
+        while jj2 < slen
+            poke8(textBuf + textN, peek8(spec + jj2))
+            textN = textN + 1
+            jj2 = jj2 + 1
+        end
+        poke8(textBuf + textN, 10)
+        textN = textN + 1
+    end
+    var newBuf: int = alloc(wlen + textN + 16)
+    var newN: int = 0
+    var n1: int = zQPutRange(newBuf, wf, 0, insertPos)
+    newN = n1
+    if newN > 0
+        if peek8(newBuf + newN - 1) != 10
+            poke8(newBuf + newN, 10)
+            newN = newN + 1
+        end
+    end
+    var i2: int = 0
+    while i2 < textN
+        poke8(newBuf + newN, peek8(textBuf + i2))
+        newN = newN + 1
+        i2 = i2 + 1
+    end
+    if insertPos < wlen
+        var n3: int = zQPutRange(newBuf, wf, insertPos, wlen)
+        newN = newN + n3
+    end
+    if zWriteFile(&gTmp, newBuf, newN) != 0
+        return 1
+    end
+    return 0
+end
+
 func cmdPkg(args: int, argsN: int) -> int
     if argsN == 0 || sEq(peek(args), "list") == 1
         oLine("zpm (Zenith Package Manager)")
@@ -1601,6 +1757,14 @@ func cmdPkg(args: int, argsN: int) -> int
         return 0
     end
     if sEq(peek(args), "install") == 1 && argsN > 1
+        var saveMode: int = 0
+        var ai: int = 0
+        while ai < argsN
+            if sEq(peek(args + ai * 8), "--save") == 1
+                saveMode = 1
+            end
+            ai = ai + 1
+        end
         var spec: int = peek(args + 8)
         # "<id>[@version]" | "ns:<id>[@version]" (main.cpp:819-831)
         sSet(&gPkgName, spec)
@@ -1638,7 +1802,7 @@ func cmdPkg(args: int, argsN: int) -> int
         end
         var pkgId: int = &gPkgName
         var fresh: int = 0
-        if ztHasPackageInstalled(pkgId, &gPkgVer) == 0
+        if ztHasPackageInstalled(pkgId, &gPkgVer, &gPkgOwner) == 0
             if ztDownloadPackage(pkgId, &gPkgVer, &gPkgOwner) == 0
                 sSet(&gMsg, "zpm: failed to download ")
                 sAdd(&gMsg, pkgId)
@@ -1668,6 +1832,20 @@ func cmdPkg(args: int, argsN: int) -> int
         sAdd(&gMsg, "@")
         sAdd(&gMsg, &gPkgVer)
         oLine(&gMsg)
+        if saveMode == 1
+            var srcRc: int = ztSaveWorkspaceDep(spec)
+            if srcRc != 0
+                sSet(&gMsg, "zpm: could not save ")
+                sAdd(&gMsg, spec)
+                sAdd(&gMsg, " to workspace.zen")
+                eprintln(&gMsg)
+                return 1
+            end
+            sSet(&gMsg, "zpm: saved ")
+            sAdd(&gMsg, spec)
+            sAdd(&gMsg, " to workspace.zen")
+            oLine(&gMsg)
+        end
         return 0
     end
     eprintln("zpm usage: zenith pkg [list] [install <id>[@version]]")
@@ -1823,7 +2001,7 @@ func cmdBuild(libModeIn: int, bugOn: int, bugStrict: int, argc: int, argv: int) 
             sAdd(&gMsg, "@")
             sAdd(&gMsg, dVer)
             oLine(&gMsg)
-            if ztHasPackageInstalled(dName, dVer) == 0
+            if ztHasPackageInstalled(dName, dVer, dOwner) == 0
                 if ztDownloadPackage(dName, dVer, dOwner) == 0
                     sSet(&gMsg, "zpm: warning: could not download ")
                     sAdd(&gMsg, dName)
@@ -2454,6 +2632,76 @@ func cmdBuild(libModeIn: int, bugOn: int, bugStrict: int, argc: int, argv: int) 
         # C++ iropt.cpp — запускаем тоже (проходы работают с -3r/-3d/-3s).
         cgSsaMode = 1
         mOptimize(prog, gCmdOptR, gCmdOptS, gCmdOptD, 0)
+    end
+
+    # ---- zpm: линковка .o пакетов через internal mix (п.5) ----
+    # C++ (main.cpp:1377..1384) «ссылал через internal mix» — но зарегистрировать
+    # пакетные объекты в mixContext из zpm-контура не делалось: вывод был
+    # print-only. Здесь мы сами регистрируем скомпилированные пакетным mCodegen'ом
+    # .o через тот же путь, что и --cc (cgMixReset + cgMixTarget + cgMixAddObjectBytes),
+    # после чего финальный mCodegen через cgMixLayout() соберёт их в бинарник.
+    if gPkgObjN > 0
+        if gCcN == 0
+            if gCxxN == 0
+                if libModeIn == 0
+                    cgMixReset()
+                    var lMixTgt: int = MIX_FLAT
+                    var lMt: int = pAppType()
+                    if gProgKo == 1
+                        lMixTgt = MIX_KO
+                    else
+                        if lMt == APP_ARM64
+                            lMixTgt = MIX_ARM64
+                        else
+                            if lMt == APP_LINUX
+                                lMixTgt = MIX_LINUX
+                            else
+                                if gProgLib == 1 || lMt == APP_EFI || lMt == APP_CONSOLE || lMt == APP_GUI
+                                    lMixTgt = MIX_PE
+                                end
+                            end
+                        end
+                    end
+                    cgMixTarget = lMixTgt
+                    var lMixOpt: int = 1
+                    var lMixMax: int = gCmdOptR
+                    if gCmdOptS > lMixMax
+                        lMixMax = gCmdOptS
+                    end
+                    if gCmdOptD > lMixMax
+                        lMixMax = gCmdOptD
+                    end
+                    if lMixMax >= 0
+                        lMixOpt = lMixMax
+                    end
+                    cgMixCOpt = lMixOpt
+                    var lOi: int = 0
+                    while lOi < gPkgObjN
+                        var lObj: int = gPkgObjFiles[lOi]
+                        var lObjLen: int = 0
+                        var lObjBuf: int = zReadFile(lObj, &lObjLen)
+                        if lObjBuf == 0 || lObjLen <= 0
+                            sSet(&gMsg, "zpm: cannot read package object ")
+                            sAdd(&gMsg, lObj)
+                            sAdd(&gMsg, " — skip linking")
+                            oLine(&gMsg)
+                        else
+                            if cgMixAddObjectBytes(lObjBuf, lObjLen, 0, lObj) != 0
+                                sSet(&gMsg, "zpm: mix: ")
+                                sAdd(&gMsg, zMixPStr(cgMixErrStr()))
+                                eprintln(&gMsg)
+                            end
+                        end
+                        lOi = lOi + 1
+                    end
+                    if cgMixHasAny == 1
+                        if cgMixTarget == MIX_LINUX
+                            zMixFillProbes()
+                        end
+                    end
+                end
+            end
+        end
     end
 
     var t: int = pAppType()
