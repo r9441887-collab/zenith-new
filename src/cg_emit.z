@@ -3259,6 +3259,50 @@ func emitMovdquStoreQ(base: int, idx: int, xmm: int)
     emit8((3 << 6) | ((idx & 7) << 3) | (base & 7))
 end
 
+func emitPsubq(dst: int, src: int)
+    if dst < 8 && src < 8
+        emit8(0x66)
+        emit8(0x0F)
+        emit8(0xFB)
+        emit8(0xC0 | ((dst & 7) << 3) | (src & 7))
+    else
+        var rex: int = 0x40
+        if dst >= 8
+            rex = rex + 4
+        end
+        if src >= 8
+            rex = rex + 1
+        end
+        emit8(rex)
+        emit8(0x0F)
+        emit8(0xFB)
+        emit8(0xC0 | ((dst & 7) << 3) | (src & 7))
+    end
+end
+
+func emitPmuld(dst: int, src: int)
+    if dst < 8 && src < 8
+        emit8(0x66)
+        emit8(0x0F)
+        emit8(0x38)
+        emit8(0x28)
+        emit8(0xC0 | ((dst & 7) << 3) | (src & 7))
+    else
+        var rex: int = 0x41
+        if dst >= 8
+            rex = rex + 4
+        end
+        if src >= 8
+            rex = rex + 1
+        end
+        emit8(rex)
+        emit8(0x0F)
+        emit8(0x38)
+        emit8(0x28)
+        emit8(0xC0 | ((dst & 7) << 3) | (src & 7))
+    end
+end
+
 func emitPaddq(dst: int, src: int)
     if dst < 8 && src < 8
         emit8(0x66)
@@ -3351,21 +3395,33 @@ end
 
 # add/sub/cmp r64, imm8: 48 83 /0|/5|/7 ib
 func emitAddImm8(r: int, v: int)
-    emit8(0x48)
+    var rex: int = 0x48
+    if r >= 8
+        rex = rex + 1
+    end
+    emit8(rex)
     emit8(0x83)
     emit8(0xC0 | (r & 7))
     emit8(v)
 end
 
 func emitSubImm8(r: int, v: int)
-    emit8(0x48)
+    var rex: int = 0x48
+    if r >= 8
+        rex = rex + 1
+    end
+    emit8(rex)
     emit8(0x83)
     emit8(0xE8 | (r & 7))
     emit8(v)
 end
 
 func emitCmpImm8(r: int, v: int)
-    emit8(0x48)
+    var rex: int = 0x48
+    if r >= 8
+        rex = rex + 1
+    end
+    emit8(rex)
     emit8(0x83)
     emit8(0xF8 | (r & 7))
     emit8(v)

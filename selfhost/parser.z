@@ -2652,9 +2652,14 @@ func parseAppType() -> int
                                                 gAppType = 9
                                                 gAppCategory = 0
                                             else
-                                                perrLineS(prevLine(), ": expected 'gui', 'console', 'linux', 'efi', 'bios', 'bare', 'stm32', 'arm64', 'android', or 'wasm' after 'app', got '", tstr, "'")
-                                                ethrowLit("Invalid app type")
-                                                return 0
+                                                if azStrLitEq(tstr, "ps5") == 1
+                                                    gAppType = 10
+                                                    gAppCategory = 0
+                                                else
+                                                    perrLineS(prevLine(), ": expected 'gui', 'console', 'linux', 'efi', 'bios', 'bare', 'stm32', 'arm64', 'android', 'ps5', or 'wasm' after 'app', got '", tstr, "'")
+                                                    ethrowLit("Invalid app type")
+                                                    return 0
+                                                end
                                             end
                                         end
                                     end
@@ -2666,7 +2671,7 @@ func parseAppType() -> int
             end
         end
     else
-        pbAt(pkLine(), "expected 'gui', 'console', 'linux', 'efi', 'bios', 'bare', 'stm32', 'arm64', 'android', or 'wasm' after 'app'")
+        pbAt(pkLine(), "expected 'gui', 'console', 'linux', 'efi', 'bios', 'bare', 'stm32', 'arm64', 'android', 'ps5', or 'wasm' after 'app'")
         ethrowLit("Expected app type")
         return 0
     end

@@ -1641,7 +1641,7 @@ void Codegen::buildPE(const std::string& outputPath) {
     // Heap area resides in .bss (zero bytes on disk, zero-initialized in memory).
     // Snap heapAreaRVA to .bss start and adjust fixups BEFORE patching code bytes.
     uint32_t rawDataEnd = dataRVA + (uint32_t)data.size();
-    uint32_t bssSize = 64 * 1024 * 1024;
+    uint32_t bssSize = 512 * 1024 * 1024;
     uint32_t bssRVA = (rawDataEnd + 0xFFF) & ~0xFFF;
     if (heapAreaRVA != bssRVA) {
         int32_t bssDelta = (int32_t)(bssRVA - heapAreaRVA);

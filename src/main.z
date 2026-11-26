@@ -264,8 +264,8 @@ func mCodegen(outPath: int, exeDir: int, isoPath: int, flags: int) -> int
         cgSsaMode = 1
     end
     var t: int = pAppType()
-    if t != 8 && t != 3 && t != 4
-        eprintln("Codegen error: пока поддерживаются 'app linux', 'app bios' и 'app bare' (слой 1)")
+    if t != 8 && t != 3 && t != 4 && t != APP_PS5
+        eprintln("Codegen error: пока поддерживаются 'app linux', 'app bios', 'app bare' и 'app ps5' (слой 1)")
         return 1
     end
     cgObjOutput = gProgObj
@@ -296,6 +296,19 @@ func mCodegen(outPath: int, exeDir: int, isoPath: int, flags: int) -> int
         eprint("Codegen error: ")
         eprintln(cgErrText())
         return 1
+    end
+    # app ps5: готовый ELF64 оборачивается в SCE SELF-контейнер (магия
+    # 0xEEF51454, структура по OpenOrbis make_fself.py). Оба пути кодогенерации
+    # — классический и --ir-ssa — заканчиваются здесь, с cgImg в руках,
+    # поэтому обёртка ставится ровно в одной точке. --obj/--ko/--lib дают
+    # неисполняемый образ, оборачивать его в SELF бессмысленно.
+    if t == APP_PS5 && cgObjOutput == 0 && cgKoDriverFlag == 0 && cgLibOutput == 0
+        cgWrapSelf()
+        if cgHasErr() != 0
+            eprint("Codegen error: ")
+            eprintln(cgErrText())
+            return 1
+        end
     end
     if zWriteFile(outPath, cgImg, cgImgLen) != 0
         eprint("Error: cannot write '")
@@ -348,6 +361,9 @@ const APP_ARM64: int = 6
 const APP_WASM: int = 7
 const APP_LINUX: int = 8
 const APP_ANDROID: int = 9
+# SCE SELF для PlayStation 5: ELF64, обёрнутый в контейнер с магией
+# 0xEEF51454 (см. cgWrapSelf в src/cg_elf.z), выход получил расширение .self.
+const APP_PS5: int = 10
 
 # Arch ids — enum class Arch in src/ast.h, declaration order
 const ARCH_X86_64: int = 2
@@ -2714,6 +2730,9 @@ func cmdBuild(libModeIn: int, bugOn: int, bugStrict: int, argc: int, argv: int) 
     if t == APP_WASM
         sSet(&gOut, mkExt(&gOut, ".wasm"))
     end
+    if t == APP_PS5 && gProgObj == 0 && gProgKo == 0
+        sSet(&gOut, mkExt(&gOut, ".self"))
+    end
 
     gProgLib = combinedIsLib
     var cgf: int = 0
@@ -2782,6 +2801,8 @@ func printUsage() -> int
     oLine("  App types:         set by the 'app' directive in the source, e.g.")
     oLine("                     app linux  |  app arm64  |  app stm32  |  app android")
     oLine("                     app efi | bare | bios | wasm | console | gui ...")
+    oLine("                     'app ps5' emits an ELF64 wrapped in an unsigned SCE SELF")
+    oLine("                     container (magic 54 14 F5 EE); output gets a .self extension")
     oLine("                     'app android' emits a static arm64-v8a ELF (API 21+); see")
     oLine("                     release/документация/21_android.txt")
     oLine("  zenith new <name>                   Create a new project")
@@ -4124,6 +4145,13 @@ func main(argc: int, argv: int) -> int
             sSet(&gOut, "a.wasm")
         else
             sSet(&gOut, mkExt(&gOut, ".wasm"))
+        end
+    end
+    if t == APP_PS5 && gProgObj == 0 && gProgKo == 0
+        if sEq(&gOut, "a.exe") || mSLen(&gOut) == 0
+            sSet(&gOut, "a.self")
+        else
+            sSet(&gOut, mkExt(&gOut, ".self"))
         end
     end
     if t == APP_LINUX

@@ -297,6 +297,7 @@ OptResult Optimizer::optimize(Program& prog, OptLevel packed, bool allowPow2Div)
         if (axisHas(2, 1)) canonicalCmp(prog, result);
         if (axisHas(2, 2)) pullPow2Products(prog, result);
         if (axisHas(6, 2)) mergeNestedIfs(prog, result);
+        if (axisHas(7, 2)) microPass(prog, result, 4);   // oRedundOps: mov/xor self-op cleanup (x-x->0, x^x->0, x&x->x, x|x->x)
         if (result.removedStatements == before) break;
     }
     if (axisHas(2, 3) && !conflictSkip(2, 2))
@@ -2565,6 +2566,21 @@ static void microRewrite(Optimizer& opt, std::unique_ptr<Expr>& e, OptResult& re
         if (op == "^") { e = makeNum(0); result.removedStatements++; return; }
         if (op == "==") { e = makeNum(1); result.removedStatements++; return; }
         if (op == "!=") { e = makeNum(0); result.removedStatements++; return; }
+    }
+    if (mode == 4) {
+        // Redundant self-operations (mov/xor-level peephole): x op x is a pure
+        // copy / zero once the operand is the same node. After backend lowering
+        // this is exactly the "mov r, r" / "xor r, r" idiom the machine peephole
+        // removes, so folding it here kills the redundant instruction at the
+        // source. Only flag-neutral-safe int ops, no side effects.
+        if (!(op == "-" || op == "^" || op == "&" || op == "|")) return;
+        if (!opt.exprDefinitelyInt(b->left.get()) || !opt.exprDefinitelyInt(b->right.get())) return;
+        if (!exprEqualZ(b->left.get(), b->right.get())) return;
+        if (opt.exprMayHaveSideEffects(b->left.get())) return;
+        if (op == "-") { e = makeNum(0); result.removedStatements++; return; }
+        if (op == "^") { e = makeNum(0); result.removedStatements++; return; }
+        if (op == "&") { std::unique_ptr<Expr> keep = std::move(b->left); e = std::move(keep); result.removedStatements++; return; }
+        if (op == "|") { std::unique_ptr<Expr> keep = std::move(b->left); e = std::move(keep); result.removedStatements++; return; }
     }
 }
 

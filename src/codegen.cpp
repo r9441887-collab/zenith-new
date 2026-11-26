@@ -3342,7 +3342,7 @@ if (auto arr = dynamic_cast<ArrayAccessExpr*>(expr)) {
             heapFixups.push_back({code.size(), heapOffsetRVA}); emit32(0);
             emit8(0x48); emit8(0x89); emit8(0xD1);  // mov rcx, rdx
             emit8(0x48); emit8(0x01); emit8(0xD9);  // add rcx, rbx
-            emit8(0x48); emit8(0x81); emit8(0xF9); emit32(64 * 1024 * 1024);
+            emit8(0x48); emit8(0x81); emit8(0xF9); emit32(512 * 1024 * 1024);
             emit8(0x0F); emit8(0x87);
             jmpFixups.push_back({code.size(), failLabel}); emit32(0);
             emit8(0x48); emit8(0x89); emit8(0x0D);
@@ -3389,7 +3389,7 @@ if (auto arr = dynamic_cast<ArrayAccessExpr*>(expr)) {
             heapFixups.push_back({code.size(), heapOffsetRVA}); emit32(0);  // rdx = offset
             emit8(0x49); emit8(0x89); emit8(0xC0); // r8 = rax (save heapArea)
             emit8(0x48); emit8(0x03); emit8(0xCA); // rcx = totalSize + offset = newOffset
-            emit8(0x48); emit8(0x81); emit8(0xF9); emit32(64 * 1024 * 1024);
+            emit8(0x48); emit8(0x81); emit8(0xF9); emit32(512 * 1024 * 1024);
             int fl = newLabel();
             emit8(0x0F); emit8(0x87); jmpFixups.push_back({code.size(), fl}); emit32(0);
             emit8(0x48); emit8(0x89); emit8(0x0D);
@@ -3687,7 +3687,7 @@ if (auto arr = dynamic_cast<ArrayAccessExpr*>(expr)) {
             heapFixups.push_back({code.size(), heapOffsetRVA}); emit32(0);
             emit8(0x49); emit8(0x89); emit8(0xC0); // mov r8, rax (save heapArea)
             emit8(0x48); emit8(0x03); emit8(0xCA); // rcx = totalSize + offset = newOffset
-            emit8(0x48); emit8(0x81); emit8(0xF9); emit32(64 * 1024 * 1024);
+            emit8(0x48); emit8(0x81); emit8(0xF9); emit32(512 * 1024 * 1024);
             int scFail = newLabel();
             emit8(0x0F); emit8(0x87);
             jmpFixups.push_back({code.size(), scFail}); emit32(0);

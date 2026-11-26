@@ -945,7 +945,7 @@ void Codegen::buildELF(const std::string& path) {
     uint32_t textSize  = (uint32_t)code.size();
     uint32_t rdataSize = (uint32_t)rdata.size();
     uint32_t dataSize  = (uint32_t)data.size();
-    uint32_t bssSize   = 64u * 1024 * 1024;   // 64 MiB heap, zero-init (NOBITS)
+    uint32_t bssSize   = 512u * 1024 * 1024;   // 64 MiB heap, zero-init (NOBITS)
     uint32_t phnum     = gotRelocs.empty() ? 2 : 4;
 
     // Compute file offsets (phdr in header; sections padded).
@@ -1303,7 +1303,7 @@ void Codegen::buildELFLib(const std::string& path) {
     uint32_t textSize  = (uint32_t)code.size();
     uint32_t rdataSize = (uint32_t)rdata.size();
     uint32_t dataSize  = (uint32_t)data.size();
-    uint32_t bssSize   = 64u * 1024 * 1024;   // 64 MiB heap, zero-init (NOBITS)
+    uint32_t bssSize   = 512u * 1024 * 1024;   // 64 MiB heap, zero-init (NOBITS)
     uint32_t phnum     = 3;                   // LOAD + LOAD + PT_DYNAMIC
 
     uint32_t headerSize = 64 + 56 * phnum;

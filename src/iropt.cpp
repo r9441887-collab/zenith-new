@@ -1696,6 +1696,60 @@ static void pruneStrings(IRProgram& ir) {
 }
 
 // ====================================================================
+// IR-level machine peephole: redundant self-operations -> identity / zero.
+//   Xor r, r -> Const 0        (x ^ x == 0)
+//   Sub r, r -> Const 0        (x - x == 0)
+//   And r, r -> Mov r, r       (x & x == x)
+//   Or  r, r -> Mov r, r       (x | x == x)
+//   Mov r, r -> garbage         (self-move)
+// Runs after SSA (same-version operands == same value) and before slot
+// compaction, so the backend (IRAsm) sees a cleaned instruction list.
+// ====================================================================
+static void machineSelfOpElim(IRFunction& fn) {
+    for (auto& in : fn.instrs) {
+        if (in.garbage) continue;
+        if (in.op != IROp::Xor && in.op != IROp::Sub && in.op != IROp::And &&
+            in.op != IROp::Or && in.op != IROp::Mov)
+            continue;
+        if (in.op == IROp::Mov) {
+            if (in.a.kind == IROperand::Reg && in.b.kind == IROperand::Reg &&
+                in.a.reg == in.b.reg) {
+                in.garbage = true;
+                fn.foldedInstrs++;
+            }
+            continue;
+        }
+        const IROperand* x = &in.a;
+        const IROperand* y = &in.b;
+        if (!x || !y) continue;
+        bool same = (x->kind == IROperand::Reg && y->kind == IROperand::Reg &&
+                     x->reg == y->reg);
+        if (!same) continue;
+        int dst = in.a.kind == IROperand::Reg ? in.a.reg : in.b.reg;
+        if (in.op == IROp::Xor || in.op == IROp::Sub) {
+            in.op = IROp::Const;
+            in.a = IROperand::mkReg(dst);
+            in.b = IROperand::mkImm(0);
+            in.c = IROperand::none();
+            in.label = -1;
+            in.cond.clear();
+            in.funcName.clear();
+            in.garbage = false;
+            fn.foldedInstrs++;
+        } else {
+            in.op = IROp::Mov;
+            in.a = IROperand::mkReg(dst);
+            in.b = IROperand::mkReg(dst);
+            in.c = IROperand::none();
+            in.label = -1;
+            in.cond.clear();
+            in.funcName.clear();
+            in.garbage = false;
+        }
+    }
+}
+
+// ====================================================================
 // entry
 // ====================================================================
 void IROpt::run(IRProgram& ir, bool speed, const std::vector<std::string>* extraRoots) {
@@ -1726,6 +1780,7 @@ void IROpt::run(IRProgram& ir, bool speed, const std::vector<std::string>* extra
         // ever emits copies that move a value between different slots.
         // Disable with ZT_NO_SSA=1 for A/B comparison.
         if (!getenv("ZT_NO_SSA")) IRSSA::optimize(fn);
+        machineSelfOpElim(fn);
         compactSlots(fn);
         reuseSlots(fn);
         // Garbage-marked instructions (classic & SSA sweeps) are skipped by

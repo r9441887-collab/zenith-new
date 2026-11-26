@@ -2005,7 +2005,8 @@ int main(int argc, char* argv[]) {
                          prog.appType == AppType::WASM ||
                          prog.appType == AppType::STM32 ||
                          prog.appType == AppType::ARM64 ||
-                         prog.appType == AppType::Android);
+                         prog.appType == AppType::Android ||
+                         prog.appType == AppType::Linux);
         if (!irTarget || sourceIsLib || libMode) {
             std::cerr << "IR: 'app " << (prog.appType == AppType::Console ? "console" : "non-console")
                       << "' / library mode is not supported by the IR backend, "
