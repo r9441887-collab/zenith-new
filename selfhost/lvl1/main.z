@@ -1,0 +1,21 @@
+# Точка входа Level 1: монтирование, форматирование, int 0x80, вызов приложения.
+
+func main() -> int
+    var m: int = fat32_mount()
+    if m != 0
+        var z: int = disk_is_zero()
+        if z == 1
+            var fr: int = fat32_format(131072)
+            if fr != 0
+                return 1
+            end
+        end
+    end
+    var m2: int = fat32_mount()
+    if m2 != 0
+        return 2
+    end
+    l1_int80_install()
+    qapp()
+    return 0
+end

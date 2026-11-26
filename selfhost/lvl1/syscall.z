@@ -1,0 +1,152 @@
+# Обработчик системных вызовов int 0x80 для Level 1.
+
+var gSysRet: int
+
+func is_valid_range(addr: int, size: int) -> int
+    if addr < 4096
+        return 0
+    end
+    if size < 0
+        return 0
+    end
+    if size > 268435456
+        return 0
+    end
+    if addr > 2147479551
+        return 0
+    end
+    if size > (2147479551 - addr)
+        return 0
+    end
+    return 1
+end
+
+func l1_isr80()
+    asm {
+        cld
+        push eax
+        push ebx
+        push ecx
+        push edx
+        push esi
+        push edi
+        push ebp
+        push edx
+        push ecx
+        push ebx
+        push eax
+        mov eax, [0x500]
+        call eax
+        add esp, 16
+        mov [esp+24], eax
+        pop ebp
+        pop edi
+        pop esi
+        pop edx
+        pop ecx
+        pop ebx
+        pop eax
+        leave
+        iret
+    }
+end
+
+func l1_int80_install()
+    var isr: int = &l1_isr80
+    var i: int = 0
+    while i < 512
+        poke32(0x2000 + i * 8, 0)
+        i = i + 1
+    end
+    poke8(0x2400, isr & 0xFF)
+    poke8(0x2401, (isr >> 8) & 0xFF)
+    poke8(0x2402, 8)
+    poke8(0x2403, 0)
+    poke8(0x2404, 0)
+    poke8(0x2405, 0xEE)
+    poke8(0x2406, (isr >> 16) & 0xFF)
+    poke8(0x2407, (isr >> 24) & 0xFF)
+    poke16(0x1F00, 2047)
+    poke32(0x1F02, 0x2000)
+    var lh: int = &l1_syscall_handler
+    poke32(0x500, lh)
+    lidt(0x1F00)
+end
+
+func l1_syscall_handler(eax: int, ebx: int, ecx: int, edx: int) -> int
+    if eax == 1
+        if is_valid_range(ebx, 11) == 0
+            return -3
+        end
+        if is_valid_range(ecx, edx) == 0
+            return -3
+        end
+        var fr: int = fat32_find_file(ebx)
+        if fr == -1
+            return -1
+        end
+        if fr != 0
+            return -2
+        end
+        var toRead: int = fat32_found_size
+        if toRead > edx
+            toRead = edx
+        end
+        var rb: int = fat32_read_file(fat32_found_cluster, toRead, ecx)
+        if rb < 0
+            return -2
+        end
+        return rb
+    end
+    if eax == 2
+        if is_valid_range(ebx, 11) == 0
+            return -3
+        end
+        if is_valid_range(ecx, edx) == 0
+            return -3
+        end
+        return fat32_write_file(ebx, ecx, edx)
+    end
+    if eax == 3
+        var fmt: int = fat32_format(ebx)
+        return fmt
+    end
+    return -4
+end
+
+func sys_read_file(name: int, buf: int, cap: int) -> int
+    var r: int = 0
+    asm {
+        mov eax, 1
+        mov ebx, [ebp+8]
+        mov ecx, [ebp+12]
+        mov edx, [ebp+16]
+        int 0x80
+        mov [ebp-4], eax
+    }
+    return r
+end
+
+func sys_write_file(name: int, buf: int, size: int) -> int
+    var r: int = 0
+    asm {
+        mov eax, 2
+        mov ebx, [ebp+8]
+        mov ecx, [ebp+12]
+        mov edx, [ebp+16]
+        int 0x80
+        mov [ebp-4], eax
+    }
+    return r
+end
+
+func sys_format(total: int) -> int
+    var r: int = 0
+    asm {
+        mov eax, 3
+        mov ebx, [ebp+8]
+        int 0x80
+        mov [ebp-4], eax
+    }
+    return r
+end

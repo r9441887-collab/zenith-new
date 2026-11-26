@@ -33,3 +33,18 @@ winpe_work/
 
 # editor / os
 .bash_history
+
+# Bootstrap-объекты, без которых свежий клон не собирается (Makefile.linux:
+# LEXOBJ_BOOT / PARSEROBJ_BOOT; обновляются через bootstrap-lexobj/bootstrap-parseobj)
+!tools/lexobj.o
+!tools/parseobj.o
+
+# Локальный мусор — не коммитить
+/*.elf
+/cube.z
+/map.z
+/t2*.z
+/test*.z
+/diag.txt
+/.zenpkg/
+/Zenith/

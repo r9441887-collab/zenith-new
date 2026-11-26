@@ -1,0 +1,696 @@
+# Надёжный FAT32-драйвер для Level 1.
+# Только литералы и явная инициализация: глобалы без инициализаторов.
+
+var fat32_part_lba: int
+var fat32_sectors_per_cluster: int
+var fat32_reserved_sectors: int
+var fat32_num_fats: int
+var fat32_sectors_per_fat: int
+var fat32_root_cluster: int
+var fat32_total_clusters: int
+var fat32_fat_begin_lba: int
+var fat32_data_begin_lba: int
+var fat32_fsinfo_sector: int
+var fat32_found_cluster: int
+var fat32_found_size: int
+var fat32_found_lba: int
+var fat32_found_off: int
+var fat32_cache_sector: int
+var fat32_cache_dirty: int
+var fat32_cache_buf: [512]int
+
+func fat32_memzero(p: int, n: int)
+    var i: int = 0
+    while i < n
+        poke8(p + i, 0)
+        i = i + 1
+    end
+end
+
+func fat32_load_bpb(base: int) -> int
+    if base < 0
+        return -2
+    end
+    if base > 0x0FFFFFFF
+        return -2
+    end
+    var bpb: [512]int
+    var bpbBase: int = &bpb
+    if disk_read_sector(base, bpbBase) != 0
+        return -2
+    end
+    if peek16(bpbBase + 11) != 512
+        return -2
+    end
+    var spc: int = peek8(bpbBase + 13)
+    if spc < 1
+        return -2
+    end
+    if spc > 128
+        return -2
+    end
+    if (spc & (spc - 1)) != 0
+        return -2
+    end
+    var reserved: int = peek16(bpbBase + 14)
+    if reserved < 1
+        return -2
+    end
+    var nfats: int = peek8(bpbBase + 16)
+    if nfats < 1
+        return -2
+    end
+    if nfats > 4
+        return -2
+    end
+    var spf: int = peek32(bpbBase + 36)
+    if spf < 1
+        return -2
+    end
+    if spf > 0x00FFFFFF
+        return -2
+    end
+    var total: int = peek32(bpbBase + 32)
+    if total <= 0
+        var t16: int = peek16(bpbBase + 19)
+        if t16 == 0
+            return -2
+        end
+        total = t16
+    end
+    if total <= 0
+        return -2
+    end
+    if total > 0x20000000
+        return -2
+    end
+    var dataBegin: int = reserved + (nfats * spf)
+    var dataSec: int = total - dataBegin
+    if dataSec < 1
+        return -2
+    end
+    var clusters: int = dataSec / spc
+    if clusters < 1
+        return -2
+    end
+    if ((spf * 512) / 4) < (clusters + 2)
+        return -2
+    end
+    var rootC: int = peek32(bpbBase + 44)
+    if rootC < 2
+        return -2
+    end
+    if rootC > (clusters + 1)
+        return -2
+    end
+    fat32_part_lba = base
+    fat32_sectors_per_cluster = spc
+    fat32_reserved_sectors = reserved
+    fat32_num_fats = nfats
+    fat32_sectors_per_fat = spf
+    fat32_fat_begin_lba = reserved
+    fat32_root_cluster = rootC
+    fat32_data_begin_lba = dataBegin
+    fat32_total_clusters = clusters
+    fat32_fsinfo_sector = peek16(bpbBase + 48)
+    if fat32_fsinfo_sector < 1
+        fat32_fsinfo_sector = -1
+    end
+    fat32_cache_sector = -1
+    fat32_cache_dirty = 0
+    return 0
+end
+
+func fat32_mount() -> int
+    var s0: [512]int
+    var s0Base: int = &s0
+    if disk_read_sector(0, s0Base) != 0
+        return -2
+    end
+    if peek16(s0Base + 510) == 0xAA55
+        var e: int = s0Base + 446
+        var ptype: int = peek8(e + 4)
+        if ptype == 0x0B
+            return fat32_load_bpb(peek32(e + 8))
+        end
+        if ptype == 0x0C
+            return fat32_load_bpb(peek32(e + 8))
+        end
+    end
+    return fat32_load_bpb(0)
+end
+
+func fat32_read_fat_sector(sec: int, buf: int) -> int
+    if sec < 0
+        return -1
+    end
+    if sec > 0x0FFFFFF8
+        return -1
+    end
+    if fat32_cache_sector == sec
+        return 0
+    end
+    if fat32_cache_dirty != 0
+        if fat32_fat_flush() != 0
+            return -1
+        end
+    end
+    if disk_read_sector(fat32_fat_begin_lba + sec, buf) != 0
+        return -1
+    end
+    fat32_cache_sector = sec
+    return 0
+end
+
+func fat32_fat_cluster(cluster: int) -> int
+    var sec: int = cluster / 128
+    var off: int = (cluster * 4) % 512
+    var cbBase: int = &fat32_cache_buf
+    if fat32_read_fat_sector(sec, cbBase) != 0
+        return -2
+    end
+    return peek32(cbBase + off) & 0x0FFFFFFF
+end
+
+func fat32_fat_set(cluster: int, val: int) -> int
+    var sec: int = cluster / 128
+    var off: int = (cluster * 4) % 512
+    var cbBase: int = &fat32_cache_buf
+    if fat32_read_fat_sector(sec, cbBase) != 0
+        return -1
+    end
+    poke32(cbBase + off, val)
+    fat32_cache_dirty = 1
+    return 0
+end
+
+func fat32_fat_flush() -> int
+    if fat32_cache_dirty != 0
+        var f: int = 0
+        while f < fat32_num_fats
+            if disk_write_sector(fat32_fat_begin_lba + f * fat32_sectors_per_fat + fat32_cache_sector, &fat32_cache_buf) != 0
+                return -1
+            end
+            f = f + 1
+        end
+        fat32_cache_dirty = 0
+    end
+    return 0
+end
+
+func fat32_name_eq(a: int, b: int) -> int
+    var i: int = 0
+    while i < 11
+        if peek8(a + i) != peek8(b + i)
+            return 0
+        end
+        i = i + 1
+    end
+    return 1
+end
+
+func fat32_find_file(name: int) -> int
+    var cluster: int = fat32_root_cluster
+    var count: int = 0
+    while cluster >= 2 && cluster < 0x0FFFFFF8 && count < (fat32_total_clusters + 1)
+        var s: int = 0
+        while s < fat32_sectors_per_cluster
+            var sbuf: [512]int
+            var sbufBase: int = &sbuf
+            var lba: int = fat32_data_begin_lba + ((cluster - 2) * fat32_sectors_per_cluster) + s
+            if disk_read_sector(lba, &sbuf) != 0
+                return -2
+            end
+            var e: int = 0
+            while e < 16
+                var entry: int = sbufBase + (e * 32)
+                var first: int = peek8(entry)
+                if first == 0
+                    fat32_found_cluster = 0
+                    fat32_found_size = 0
+                    fat32_found_lba = 0
+                    fat32_found_off = 0
+                    return -1
+                end
+                var attr: int = peek8(entry + 11)
+                var isLfn: int = 0
+                if (attr & 0x0F) == 0x0F
+                    isLfn = 1
+                end
+                var isVol: int = 0
+                if (attr & 0x08) != 0
+                    isVol = 1
+                end
+                var isDir: int = 0
+                if (attr & 0x10) != 0
+                    isDir = 1
+                end
+                if first != 0xE5 && isLfn == 0 && isVol == 0 && isDir == 0
+                    if fat32_name_eq(entry, name) == 1
+                        fat32_found_cluster = peek16(entry + 26) | (peek16(entry + 20) * 65536)
+                        fat32_found_size = peek32(entry + 28)
+                        fat32_found_lba = lba
+                        fat32_found_off = e * 32
+                        return 0
+                    end
+                end
+                e = e + 1
+            end
+            s = s + 1
+        end
+        var nc: int = fat32_fat_cluster(cluster)
+        if nc >= 0x0FFFFFF8
+            break
+        end
+        if nc < 2
+            return -2
+        end
+        cluster = nc
+        count = count + 1
+    end
+    return -1
+end
+
+func fat32_find_free_slot() -> int
+    var cluster: int = fat32_root_cluster
+    var count: int = 0
+    while cluster >= 2 && cluster < 0x0FFFFFF8 && count < (fat32_total_clusters + 1)
+        var s: int = 0
+        while s < fat32_sectors_per_cluster
+            var sbuf: [512]int
+            var sbufBase: int = &sbuf
+            var lba: int = fat32_data_begin_lba + ((cluster - 2) * fat32_sectors_per_cluster) + s
+            if disk_read_sector(lba, &sbuf) != 0
+                return -1
+            end
+            var e: int = 0
+            while e < 16
+                var entry: int = sbufBase + (e * 32)
+                var first: int = peek8(entry)
+                if first == 0 || first == 0xE5
+                    fat32_found_lba = lba
+                    fat32_found_off = e * 32
+                    return 0
+                end
+                e = e + 1
+            end
+            s = s + 1
+        end
+        var nc: int = fat32_fat_cluster(cluster)
+        if nc >= 0x0FFFFFF8
+            break
+        end
+        if nc < 2
+            return -1
+        end
+        cluster = nc
+        count = count + 1
+    end
+    return -1
+end
+
+func fat32_write_dir_entry(lba: int, off: int, name: int, attr: int, cluster: int, size: int) -> int
+    var sbuf: [512]int
+    var sbufBase: int = &sbuf
+    if disk_read_sector(lba, &sbuf) != 0
+        return -1
+    end
+    var i: int = 0
+    while i < 32
+        poke8(sbufBase + off + i, 0)
+        i = i + 1
+    end
+    var j: int = 0
+    while j < 11
+        poke8(sbufBase + off + j, peek8(name + j))
+        j = j + 1
+    end
+    poke8(sbufBase + off + 11, attr)
+    poke8(sbufBase + off + 12, 0)
+    poke8(sbufBase + off + 13, 0)
+    poke8(sbufBase + off + 14, 0)
+    poke8(sbufBase + off + 15, 0)
+    poke8(sbufBase + off + 16, 0)
+    poke8(sbufBase + off + 17, 0)
+    poke8(sbufBase + off + 18, 0)
+    poke8(sbufBase + off + 19, 0)
+    var hi: int = cluster / 65536
+    poke8(sbufBase + off + 20, (cluster / 65536) & 0xFF)
+    poke8(sbufBase + off + 21, (cluster / 256) & 0xFF)
+    poke8(sbufBase + off + 22, 0)
+    poke8(sbufBase + off + 23, 0)
+    poke8(sbufBase + off + 24, 0)
+    poke8(sbufBase + off + 25, 0)
+    poke8(sbufBase + off + 26, cluster & 0xFF)
+    poke8(sbufBase + off + 27, (cluster / 256) & 0xFF)
+    poke8(sbufBase + off + 28, size & 0xFF)
+    poke8(sbufBase + off + 29, (size / 256) & 0xFF)
+    poke8(sbufBase + off + 30, (size / 65536) & 0xFF)
+    poke8(sbufBase + off + 31, 0)
+    if disk_write_sector(lba, &sbuf) != 0
+        return -1
+    end
+    return 0
+end
+
+func fat32_cluster_bytes() -> int
+    return fat32_sectors_per_cluster * 512
+end
+
+func fat32_cluster_to_lba(cluster: int) -> int
+    return fat32_data_begin_lba + ((cluster - 2) * fat32_sectors_per_cluster)
+end
+
+func fat32_read_data(start: int, size: int, buf: int) -> int
+    if start < 2
+        return -2
+    end
+    if size < 0
+        return -2
+    end
+    var done: int = 0
+    var cur: int = start
+    while done < size && cur >= 2 && cur < 0x0FFFFFF8
+        if cur > (fat32_total_clusters + 1)
+            return -2
+        end
+        var lba: int = fat32_data_begin_lba + ((cur - 2) * fat32_sectors_per_cluster)
+        var s: int = 0
+        while s < fat32_sectors_per_cluster && done < size
+            var sbuf: [512]int
+            var sbufBase: int = &sbuf
+            if disk_read_sector(lba + s, &sbuf) != 0
+                return -2
+            end
+            var toCopy: int = 512
+            if done + toCopy > size
+                toCopy = size - done
+            end
+            var j: int = 0
+            while j < toCopy
+                poke8(buf + done + j, peek8(sbufBase + j))
+                j = j + 1
+            end
+            done = done + toCopy
+            s = s + 1
+        end
+        if done >= size
+            break
+        end
+        var nc: int = fat32_fat_cluster(cur)
+        if nc < 2 || nc >= 0x0FFFFFF8
+            break
+        end
+        cur = nc
+    end
+    return done
+end
+
+func fat32_read_file(start: int, size: int, buf: int) -> int
+    if size <= 0
+        return 0
+    end
+    if start < 2
+        return -2
+    end
+    return fat32_read_data(start, size, buf)
+end
+
+func fat32_alloc_chain(n: int) -> int
+    if n < 1
+        return -1
+    end
+    var c: int = 3
+    while c < (fat32_total_clusters + 2)
+        var v: int = fat32_fat_cluster(c)
+        if v == 0
+            break
+        end
+        c = c + 1
+    end
+    if c >= (fat32_total_clusters + 2)
+        return -1
+    end
+    var first: int = c
+    var cc: int = c
+    var idx: int = 0
+    while idx < n
+        if idx == (n - 1)
+            if fat32_fat_set(cc, 0x0FFFFFFF) != 0
+                return -1
+            end
+        end
+        if idx < (n - 1)
+            if fat32_fat_set(cc, cc + 1) != 0
+                return -1
+            end
+        end
+        cc = cc + 1
+        idx = idx + 1
+    end
+    if fat32_fat_flush() != 0
+        return -1
+    end
+    return first
+end
+
+func fat32_free_chain(start: int) -> int
+    var cur: int = start
+    while cur >= 2 && cur < 0x0FFFFFF8
+        var nc: int = fat32_fat_cluster(cur)
+        if fat32_fat_set(cur, 0) != 0
+            return -1
+        end
+        if nc < 2 || nc >= 0x0FFFFFF8
+            break
+        end
+        cur = nc
+    end
+    if fat32_fat_flush() != 0
+        return -1
+    end
+    return 0
+end
+
+func fat32_write_data(start: int, buf: int, size: int) -> int
+    if start < 2
+        return -2
+    end
+    if size < 0
+        return -2
+    end
+    var done: int = 0
+    var cur: int = start
+    while done < size && cur >= 2 && cur < 0x0FFFFFF8
+        if cur > (fat32_total_clusters + 1)
+            return -2
+        end
+        var lba: int = fat32_data_begin_lba + ((cur - 2) * fat32_sectors_per_cluster)
+        var s: int = 0
+        while s < fat32_sectors_per_cluster && done < size
+            var sbuf: [512]int
+            var sbufBase: int = &sbuf
+            var q: int = 0
+            while q < 512
+                poke8(sbufBase + q, 0)
+                q = q + 1
+            end
+            var toCopy: int = 512
+            if done + toCopy > size
+                toCopy = size - done
+            end
+            var j: int = 0
+            while j < toCopy
+                poke8(sbufBase + j, peek8(buf + done + j))
+                j = j + 1
+            end
+            if disk_write_sector(lba + s, &sbuf) != 0
+                return -2
+            end
+            done = done + toCopy
+            s = s + 1
+        end
+        if done >= size
+            break
+        end
+        var nc: int = fat32_fat_cluster(cur)
+        if nc < 2 || nc >= 0x0FFFFFF8
+            return -2
+        end
+        cur = nc
+    end
+    if done < size
+        return -2
+    end
+    if disk_flush() != 0
+        return -2
+    end
+    return 0
+end
+
+func fat32_write_file(name: int, buf: int, size: int) -> int
+    var fr: int = fat32_find_file(name)
+    if fr == 0
+        var old: int = fat32_found_cluster
+        var oldSize: int = fat32_found_size
+        var oldLba: int = fat32_found_lba
+        var oldOff: int = fat32_found_off
+        if size <= 0
+            if old >= 2
+                if fat32_free_chain(old) != 0
+                    return -2
+                end
+            end
+            if fat32_write_dir_entry(oldLba, oldOff, name, 0x20, 0, 0) != 0
+                return -2
+            end
+            return 0
+        end
+        var clbytes: int = fat32_cluster_bytes()
+        var n: int = 0
+        if size <= clbytes
+            n = 1
+        end
+        if size > clbytes
+            n = size / clbytes
+            if (size % clbytes) != 0
+                n = n + 1
+            end
+        end
+        var ar: int = fat32_alloc_chain(n)
+        if ar == -1
+            return -5
+        end
+        var newStart: int = ar
+        if fat32_write_data(newStart, buf, size) != 0
+            fat32_free_chain(newStart)
+            return -2
+        end
+        if old >= 2
+            fat32_free_chain(old)
+        end
+        if fat32_write_dir_entry(fat32_found_lba, fat32_found_off, name, 0x20, newStart, size) != 0
+            return -2
+        end
+        return size
+    end
+    if fat32_find_free_slot() != 0
+        return -5
+    end
+    var slotLba: int = fat32_found_lba
+    var slotOff: int = fat32_found_off
+    var clbytes2: int = fat32_cluster_bytes()
+    var n2: int = 0
+    if size <= clbytes2
+        n2 = 1
+    end
+    if size > clbytes2
+        n2 = size / clbytes2
+        if (size % clbytes2) != 0
+            n2 = n2 + 1
+        end
+    end
+    var ar2: int = fat32_alloc_chain(n2)
+    if ar2 == -1
+        return -5
+    end
+    var st: int = ar2
+    if fat32_write_data(st, buf, size) != 0
+        fat32_free_chain(st)
+        return -2
+    end
+    if fat32_write_dir_entry(slotLba, slotOff, name, 0x20, st, size) != 0
+        fat32_free_chain(st)
+        return -2
+    end
+    return size
+end
+
+func fat32_format(total: int) -> int
+    if total < 2
+        return -2
+    end
+    var spc: int = 4
+    var reserved: int = 1
+    var nfats: int = 2
+    var spf: int = 256
+    var dataBegin: int = reserved + (nfats * spf)
+    if total < dataBegin
+        return -2
+    end
+    var clusters: int = (total - dataBegin) / spc
+    if clusters < 1
+        return -2
+    end
+    var cbBase: int = &fat32_cache_buf
+    fat32_part_lba = 0
+    fat32_sectors_per_cluster = spc
+    fat32_reserved_sectors = reserved
+    fat32_num_fats = nfats
+    fat32_sectors_per_fat = spf
+    fat32_fat_begin_lba = reserved
+    fat32_root_cluster = 2
+    fat32_data_begin_lba = dataBegin
+    fat32_total_clusters = clusters
+    fat32_fsinfo_sector = 1
+    fat32_cache_sector = -1
+    fat32_cache_dirty = 0
+    var f: int = 0
+    while f < (nfats * spf)
+        fat32_memzero(&fat32_cache_buf, 512)
+        if disk_write_sector(reserved + f, &fat32_cache_buf) != 0
+            return -2
+        end
+        f = f + 1
+    end
+    var s: int = dataBegin
+    while s < total
+        fat32_memzero(&fat32_cache_buf, 512)
+        if disk_write_sector(s, &fat32_cache_buf) != 0
+            return -2
+        end
+        s = s + 1
+    end
+    fat32_fat_begin_lba = reserved
+    if fat32_fat_set(2, 0x0FFFFFFF) != 0
+        return -2
+    end
+    if fat32_fat_flush() != 0
+        return -2
+    end
+    fat32_memzero(&fat32_cache_buf, 512)
+    poke8(cbBase + 0, 0x90)
+    poke8(cbBase + 3, 90)
+    poke8(cbBase + 4, 69)
+    poke8(cbBase + 5, 78)
+    poke8(cbBase + 6, 73)
+    poke8(cbBase + 7, 84)
+    poke8(cbBase + 8, 0)
+    poke8(cbBase + 9, 0)
+    poke8(cbBase + 10, 0)
+    poke16(cbBase + 11, 512)
+    poke8(cbBase + 13, 4)
+    poke16(cbBase + 14, 1)
+    poke8(cbBase + 16, 2)
+    poke8(cbBase + 17, 512)
+    poke16(cbBase + 19, 0)
+    poke8(cbBase + 21, 248)
+    poke16(cbBase + 22, 0)
+    poke16(cbBase + 24, 1)
+    poke16(cbBase + 26, 255)
+    poke32(cbBase + 28, 0)
+    poke32(cbBase + 32, total)
+    poke32(cbBase + 36, 256)
+    poke32(cbBase + 44, 2)
+    poke16(cbBase + 48, 1)
+    poke16(cbBase + 510, 0xAA55)
+    if disk_write_sector(0, &fat32_cache_buf) != 0
+        return -2
+    end
+    fat32_cache_sector = -1
+    fat32_cache_dirty = 0
+    if disk_flush() != 0
+        return -2
+    end
+    return 0
+end

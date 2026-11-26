@@ -1,0 +1,203 @@
+# Полный драйвер ATA PIO для Level 1.
+# Чтение, запись, IDENTIFY, проверка нулевого диска.
+
+var gAtaBase: int
+var gAtaRegData: int
+var gAtaRegErr: int
+var gAtaRegSectCount: int
+var gAtaRegLbaLow: int
+var gAtaRegLbaMid: int
+var gAtaRegLbaHigh: int
+var gAtaRegDrive: int
+var gAtaRegCommand: int
+var gAtaRegStatus: int
+var gAtaSrBsy: int
+var gAtaSrDrq: int
+var gAtaSrErr: int
+
+func gAtaInit()
+    gAtaBase = 0x1F0
+    gAtaRegData = 0x1F0
+    gAtaRegErr = 0x1F1
+    gAtaRegSectCount = 0x1F2
+    gAtaRegLbaLow = 0x1F3
+    gAtaRegLbaMid = 0x1F4
+    gAtaRegLbaHigh = 0x1F5
+    gAtaRegDrive = 0x1F6
+    gAtaRegCommand = 0x1F7
+    gAtaRegStatus = 0x1F7
+    gAtaSrBsy = 0x80
+    gAtaSrDrq = 0x08
+    gAtaSrErr = 0x01
+end
+
+func ata_delay()
+    var t: int = inb(0x1F7)
+    t = inb(0x1F7)
+    t = inb(0x1F7)
+    t = inb(0x1F7)
+end
+
+func ata_wait_bsy() -> int
+    var i: int = 0
+    while i < 2000000
+        var st: int = inb(0x1F7)
+        if (st & 0x80) == 0
+            return 0
+        end
+        i = i + 1
+    end
+    return -1
+end
+
+func ata_wait_drq() -> int
+    var i: int = 0
+    while i < 2000000
+        var st: int = inb(0x1F7)
+        if (st & 0x80) == 0
+            if (st & 0x01) != 0
+                return -1
+            end
+            if (st & 0x08) != 0
+                return 0
+            end
+        end
+        i = i + 1
+    end
+    return -1
+end
+
+func ata_select(lba: int)
+    outb(0x1F6, 0xE0 | ((lba >> 24) & 0x0F))
+    ata_delay()
+end
+
+func disk_read_sector(lba: int, buf: int) -> int
+    if lba < 0
+        return -1
+    end
+    if lba > 0x0FFFFFFF
+        return -1
+    end
+    if ata_wait_bsy() != 0
+        return -1
+    end
+    ata_select(lba)
+    outb(0x1F2, 1)
+    outb(0x1F3, lba & 0xFF)
+    outb(0x1F4, (lba >> 8) & 0xFF)
+    outb(0x1F5, (lba >> 16) & 0xFF)
+    outb(0x1F7, 0x20)
+    if ata_wait_drq() != 0
+        return -1
+    end
+    var i: int = 0
+    while i < 256
+        var d: int = inw(0x1F0)
+        poke16(buf + i * 2, d)
+        i = i + 1
+    end
+    return 0
+end
+
+func disk_write_sector(lba: int, buf: int) -> int
+    if lba < 0
+        return -1
+    end
+    if lba > 0x0FFFFFFF
+        return -1
+    end
+    if ata_wait_bsy() != 0
+        return -1
+    end
+    ata_select(lba)
+    outb(0x1F2, 1)
+    outb(0x1F3, lba & 0xFF)
+    outb(0x1F4, (lba >> 8) & 0xFF)
+    outb(0x1F5, (lba >> 16) & 0xFF)
+    outb(0x1F7, 0x30)
+    if ata_wait_drq() != 0
+        return -1
+    end
+    var i: int = 0
+    while i < 256
+        var d: int = peek16(buf + i * 2)
+        outw(0x1F0, d)
+        i = i + 1
+    end
+    if ata_wait_bsy() != 0
+        return -1
+    end
+    if (inb(0x1F7) & 0x01) != 0
+        return -1
+    end
+    return 0
+end
+
+func disk_flush() -> int
+    if ata_wait_bsy() != 0
+        return -1
+    end
+    outb(0x1F7, 0xE7)
+    if ata_wait_bsy() != 0
+        return -1
+    end
+    if (inb(0x1F7) & 0x01) != 0
+        return -1
+    end
+    return 0
+end
+
+func disk_identify() -> int
+    if ata_wait_bsy() != 0
+        return -1
+    end
+    ata_select(0)
+    outb(0x1F2, 0)
+    outb(0x1F3, 0)
+    outb(0x1F4, 0)
+    outb(0x1F5, 0)
+    outb(0x1F7, 0xEC)
+    var st: int = inb(0x1F7)
+    if st == 0
+        return -1
+    end
+    if ata_wait_drq() != 0
+        return -1
+    end
+    var buf: [256]int
+    var bufBase: int = &buf
+    var i: int = 0
+    while i < 256
+        var d: int = inw(0x1F0)
+        poke16(bufBase + i * 2, d)
+        i = i + 1
+    end
+    var caps: int = peek16(bufBase + 98)
+    if (caps & 0x0200) == 0
+        return -1
+    end
+    var lba28: int = peek16(bufBase + 120) | (peek16(bufBase + 122) * 65536)
+    if lba28 <= 0
+        return -1
+    end
+    return lba28
+end
+
+func disk_is_zero() -> int
+    var buf: [512]int
+    var bufBase: int = &buf
+    if disk_read_sector(0, bufBase) != 0
+        return -1
+    end
+    var i: int = 0
+    var acc: int = 0
+    while i < 512
+        acc = acc | peek8(bufBase + i)
+        i = i + 1
+    end
+    if acc == 0
+        return 1
+    end
+    return 0
+end
