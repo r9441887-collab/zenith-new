@@ -1,0 +1,43 @@
+var rcX86Err: int = 0
+var rcX86Off: int = 0
+var rcX86End: int = 0
+var rcX86RetVal: int = 0
+var rcX86RetTC: int = 0
+var rcX86RetEmitted: int = 0
+var rcX86Cur: int = 0
+var rcX86Val: [16]int
+var rcX86LastA: int = 0
+var rcX86LastB: int = 0
+var rcX86HasCmp: int = 0
+var rcX86BlobSecRva: [4096]int
+var rcX86BlobN: int = 0
+
+func rcX86ValSet(r: int, v: int)
+    if r >= 0 && r < 16
+        rcX86Val[r] = v
+    end
+end
+
+func rcX86ValGet(r: int) -> int
+    if r >= 0 && r < 16
+        return rcX86Val[r]
+    end
+    return 0 - 1
+end
+
+func rcX86Run(start: int, stop: int, retTC: int, cur: int) -> int
+    return 0
+end
+
+func rcX86Ret()
+    ssirTermRet(rcX86RetVal)
+    rcX86RetEmitted = 1
+end
+
+func rcX86Loop() -> int
+    var si: int = 0
+    while si < 4
+        si = si + 1
+    end
+    return 0
+end

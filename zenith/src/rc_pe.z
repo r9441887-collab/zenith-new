@@ -1,0 +1,122 @@
+# src/rc_pe.z — Windows PE (PE32+) reader for the recompiler (silhouette).
+#
+# Реализация — чистый Z: MZ/PE заголовки, COFF, optional header (PE32+),
+# секции. Все смещения — от начала буфера (buf). Публичные состояния
+# (rcPe*) используют лифтинг (rc_lift.z) для связывания с IR/генерацией.
+
+var rcPeErr: int = 0
+var rcPeNFunc: int = 0
+var rcPeFuncRva: [4096]int
+var rcPeFuncName: [4096]int
+var rcPeDataN: int = 0
+var rcPeDataPtr: [4096]int
+var rcPeDataLen: [4096]int
+var rcPeEntryRva: int = 0
+var rcPeImgBase: int = 0x140000000
+var rcPePtrSize: int = 8
+var rcPeFuncPtrSize: int = 4
+var rcPeSecN: int = 0
+var rcPeSecRva: [64]int
+var rcPeSecOff: [64]int
+var rcPeSecSize: [64]int
+
+func rcPePeek16(buf: int, off: int) -> int
+    var v: int = peek8(buf + off)
+    v = v + (peek8(buf + off + 1) * 256)
+    return v
+end
+
+func rcPePeek32(buf: int, off: int) -> int
+    var v: int = peek8(buf + off)
+    v = v + (peek8(buf + off + 1) * 256)
+    v = v + (peek8(buf + off + 2) * 65536)
+    v = v + (peek8(buf + off + 3) * 16777216)
+    return v
+end
+
+func rcPePeek64(buf: int, off: int) -> int
+    var v: int = 0
+    var k: int = 0
+    while k < 8
+        v = v * 256 + peek8(buf + off + k)
+        k = k + 1
+    end
+    return v
+end
+
+# файл-оффсет секции по RVA (0 - 1 если не найдена)
+func rcPeRvaToOff(rva: int) -> int
+    var i: int = 0
+    while i < rcPeSecN
+        if rcPeSecRva[i] <= rva
+            if rva < rcPeSecRva[i] + rcPeSecSize[i]
+                return rcPeSecOff[i] + (rva - rcPeSecRva[i])
+            end
+        end
+        i = i + 1
+    end
+    return 0 - 1
+end
+
+func rcPeParse(buf: int, len: int) -> int
+    rcPeErr = 0
+    rcPeNFunc = 0
+    rcPeDataN = 0
+    rcPeEntryRva = 0
+    rcPeSecN = 0
+    if len < 0x40
+        rcPeErr = 1
+        return 1
+    end
+    if rcPePeek16(buf, 0) != 0x5A4D
+        rcPeErr = 2
+        return 2
+    end
+    var peOff: int = rcPePeek32(buf, 0x3C)
+    if peOff + 0x18 > len
+        rcPeErr = 3
+        return 3
+    end
+    if rcPePeek32(buf, peOff) != 0x00004550
+        rcPeErr = 4
+        return 4
+    end
+    var coff: int = peOff + 4
+    var machine: int = rcPePeek16(buf, coff + 4)
+    var nsec: int = rcPePeek16(buf, coff + 2)
+    var optSize: int = rcPePeek16(buf, coff + 16)
+    var opt: int = coff + 20
+    var is64: int = 0
+    if rcPePeek16(buf, opt) == 0x20B
+        is64 = 1
+    end
+    rcPeImgBase = 0x140000000
+    if is64 == 1
+        rcPeImgBase = rcPePeek64(buf, opt + 0x08)
+    end
+    rcPeEntryRva = rcPePeek32(buf, opt + 0x18)
+    var secTable: int = opt + optSize
+    var i: int = 0
+    while i < nsec
+        var sh: int = secTable + i * 40
+        var vs: int = rcPePeek32(buf, sh + 8)
+        var va: int = rcPePeek32(buf, sh + 12)
+        var rs: int = rcPePeek32(buf, sh + 16)
+        var rp: int = rcPePeek32(buf, sh + 20)
+        if i < 64
+            rcPeSecRva[i] = va
+            rcPeSecOff[i] = rp
+            rcPeSecSize[i] = rs
+            rcPeSecN = rcPeSecN + 1
+        end
+        if rs > 0 && vs > 0
+            if rcPeDataN < 4096
+                rcPeDataN = rcPeDataN + 1
+                rcPeDataPtr[rcPeDataN - 1] = buf + rp
+                rcPeDataLen[rcPeDataN - 1] = rs
+            end
+        end
+        i = i + 1
+    end
+    return 0
+end

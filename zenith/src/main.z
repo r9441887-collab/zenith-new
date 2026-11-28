@@ -1,15 +1,16 @@
 # Zenith compiler driver — src/main.z, the .z replacement for src/main.cpp.
 #
 # Ownership: this file drives the compilation (argv, files, include/use
-# expansion, output naming, messages). The compiler core behind it is still
-# C++ and is reached only through the temporary ABI in src/zffi.h — see that
-# header for which zffi_* symbol each backend will take over.
+# expansion, output naming, messages). On Linux the pipeline behind it is
+# self-hosted: selfhost/parser.z produces the ZAST, selfhost/opt.z optimizes
+# it, and src/codegen.z emits the ELF. The C++ compiler remains the bootstrap
+# that builds this driver and the byte-parity reference for the tests.
 #
 # No IR here on purpose: the IR pipeline is being rewritten from scratch
 # (PLAN.md), so --ir is rejected instead of being carried over.
 #
-# Not ported yet (build/linux/zenith still owns these):
-#   zenith new / zenith build / --watch / --cc / --cxx
+# Layer 2, still C++: PE/EFI/BIOS/Bare/STM32/ARM64/Android/WASM app targets
+# and Windows PE C/C++ mixing.
 #
 # Build: 'make zdriver' -> build/linux/zenith-z
 
@@ -19,22 +20,26 @@ app linux
 # (parseRun не дедуплицирует — diamond даёт "Duplicate function")
 use ../src/zio
 use ../src/zprep
+use ../src/zextract
 use ../src/zsyslibs
 use ../src/zdisasm
 use ../selfhost/parser
 use ../selfhost/bugfind
+use ../src/lvl1_blob
 use codegen
+use rc_pe
+use rc_x86
+use rc_lift
 
-# ===================== temporary C ABI (src/zffi.h) =====================
+# ===================== driver command blocks =====================
 
 
 # 'zenith new' / '--watch' (src/main.cpp cmdNew / cmdWatch)
 
-# C/C++ mixing (--cc / --cxx): zffi_* — C ABI для mix-функций (реализованы в
-# C++ через zffi.h). В selfhost-образе недоступны (нет C++ toolchain), поэтому
-# extern-объявления удалены. Блок --mix заменён на заглушку с ошибкой.
+# C/C++ mixing (--cc / --cxx): the driver blocks live below; cg_mix.z and
+# mixobj.z handle object inspection and toolchain invocation.
 
-# 'zenith build'
+# 'zenith build' (workspace.zen)
 
 
 # ===================== состояние «программы» (часть 23) =====================
@@ -43,6 +48,23 @@ use codegen
 var gProgLen: int = 0      # длина ZAST-blob (для bfBind)
 var gProgLib: int = 0      # prog.isLibrary
 var gProgObj: int = 0      # prog.objOutput (--obj)
+
+# ---- SSA IR (--ir / --ir-ssa): общая с парсером-основной программой ----
+# cmdBuild() читает ssaMode в своём `if ssaMode == 0`, поэтому она должна
+# быть глобальной, а не локальной main() — локальная область видимости
+# cmdBuild() не видит и компилятор падал с "undefined variable 'ssaMode'".
+var ssaMode: int = 0
+var cgLiftPending: int = 0
+var perFileMode: int = 0
+
+# ---- Level 1 (qemu() + встроенная FAT32-система) ----
+var gQemuMode: int = 0     # маркер qemu() найден -> система встраивается
+var gQMkStart: int = -1    # смещение строки маркера
+var gQMkEnd: int = -1      # конец строки маркера
+var gQSeg: int = 0         # длина собранного буфера Level 1
+var gQemuNoRun: int = 0   # --no-run
+var gQemuDisplay: int = 0 # --qemu-display (0 = none, 1 = sdl)
+var gRing: int = 3         # ring пользователя (-ring 0)
 var gProgKo: int = 0       # prog.koDriver
 var gProgArch: int = 0     # prog.arch (0 = Auto; 1=X86_32 2=X86_64 3=ARM 4=ARM64)
 
@@ -164,7 +186,7 @@ func mOptWarn(i: int)
     # ZAST-строки БЕЗ завершающего NUL (selfhost/ast.z azStr) — печать
     # счётчиком, иначе eprint уходит за край арены (при mix-присадке
     # арена заполнена плотнее и упиралась в unmapped).
-    zOutSlice(azStrPtr(wid), azStrLen(wid))
+    zErrSlice(azStrPtr(wid), azStrLen(wid))
     eprintln("'")
 end
 
@@ -179,7 +201,7 @@ func mOptimize(blob: int, r: int, s: int, d: int, allowPow2: int) -> int
             r = 0
         end
     end
-    oOptRun(oPackAxes(r, s, d), allowPow2, gProgLib, gProgKo, pArch())
+    oOptRun(oPackAxes(r, s, d), allowPow2, gProgLib, gProgKo, pArch(), gProgObj)
     var wn: int = oWarnCount()
     var i: int = 0
     while i < wn
@@ -239,23 +261,42 @@ func mConfigure(flags: int, archOpt: int) -> int
     return 0
 end
 
-# zffi_codegen (zffi.cpp:748) — слой 1: только Linux-ELF в cgImg + запись
-# файла. KO/PE/EFI/шидеры — слой 2 (ещё на C++-мосту).
+# zffi_codegen (zffi.cpp:748) — Linux-ELF (EXE, ET_REL --obj/.ko, .so) в
+# cgImg + запись файла. PE/EFI/остальные app-таргеты — слой 2 (ещё на
+# C++-мосту).
 func mCodegen(outPath: int, exeDir: int, isoPath: int, flags: int) -> int
-    if gProgObj == 1
-        eprintln("Error: --obj (KO/ET_REL) ещё на C++-мосту — слой 2")
-        return 2
+    if ssaMode == 1
+        cgSsaMode = 1
     end
-    if pAppType() != 8
-        eprintln("Codegen error: пока поддержан только 'app linux' (слой 1)")
+    var t: int = pAppType()
+    if t != 8 && t != 3 && t != 4 && t != APP_PS5
+        eprintln("Codegen error: пока поддерживаются 'app linux', 'app bios', 'app bare' и 'app ps5' (слой 1)")
         return 1
     end
-    cgBind(parseOutPtr(), gProgLen)
     cgObjOutput = gProgObj
     cgKoDriverFlag = gProgKo
     cgLibOutput = 0
     if flags & CG_LIBOUT != 0
         cgLibOutput = 1
+    end
+    if cgLiftPending == 0
+        cgBind(parseOutPtr(), gProgLen)
+    end
+    # cgBind выделяет буфер синтетических строк; если аллокация не удалась,
+    # ошибка должна пережить cgFreshState() внутри cgGenerateWide.
+    if cgHasErr() != 0
+        eprint("Codegen error: ")
+        eprintln(cgErrText())
+        return 1
+    end
+    # --ir / --ir-ssa: ZAST -> SSA IR (с phi) до генерации; оптимизатор не
+    # вызывается, cgGenerateWide() увидит cgSsaMode == 1 и уйдёт в ssixEmit().
+    if cgSsaMode == 1 && cgLiftPending == 0
+        if ssirBuild() != 0
+            eprint("SSA IR error: ")
+            eprintln(ssirErrText())
+            return 1
+        end
     end
     cgGenerateWide()
     if cgHasErr() != 0
@@ -263,11 +304,44 @@ func mCodegen(outPath: int, exeDir: int, isoPath: int, flags: int) -> int
         eprintln(cgErrText())
         return 1
     end
+    # app ps5: готовый ELF64 оборачивается в SCE SELF-контейнер (магия
+    # 0xEEF51454, структура по OpenOrbis make_fself.py). Оба пути кодогенерации
+    # — классический и --ir-ssa — заканчиваются здесь, с cgImg в руках,
+    # поэтому обёртка ставится ровно в одной точке. --obj/--ko/--lib дают
+    # неисполняемый образ, оборачивать его в SELF бессмысленно.
+    if t == APP_PS5 && cgObjOutput == 0 && cgKoDriverFlag == 0 && cgLibOutput == 0
+        cgWrapSelf()
+        if cgHasErr() != 0
+            eprint("Codegen error: ")
+            eprintln(cgErrText())
+            return 1
+        end
+    end
     if zWriteFile(outPath, cgImg, cgImgLen) != 0
         eprint("Error: cannot write '")
         eprint(outPath)
         eprintln("'")
         return 1
+    end
+    # --iso: wrap the flat boot image into a bootable ISO 9660 (El Torito).
+    # BIOS/Bare go through cgBiosBuildIso (stub + flat image -> ISO); the
+    # backend itself rejects the EFI app type.
+    if isoPath != 0
+        if t != APP_EFI && t != APP_BARE && t != APP_BIOS
+            eprintln("Error: --iso is only supported for efi, bare or bios targets")
+            return 1
+        end
+        cgBiosBuildIso(outPath)
+        if cgHasErr() != 0
+            eprint("Codegen error: ")
+            eprintln(cgErrText())
+            return 1
+        end
+        if zWriteFile(isoPath, cgIsoBuf, cgIsoLen) != 0
+            eprint("Error: cannot write '")
+            eprintln(isoPath)
+            return 1
+        end
     end
     return 0
 end
@@ -294,6 +368,9 @@ const APP_ARM64: int = 6
 const APP_WASM: int = 7
 const APP_LINUX: int = 8
 const APP_ANDROID: int = 9
+# SCE SELF для PlayStation 5: ELF64, обёрнутый в контейнер с магией
+# 0xEEF51454 (см. cgWrapSelf в src/cg_elf.z), выход получил расширение .self.
+const APP_PS5: int = 10
 
 # Arch ids — enum class Arch in src/ast.h, declaration order
 const ARCH_X86_64: int = 2
@@ -438,6 +515,19 @@ func sAddRange(dst: int, src: int, start: int, stop: int) -> int
     end
     poke8(d + i, 0)
     return dst
+end
+
+# Raw-buffer copy: dst[0..) = src[start:stop); returns bytes written.
+# (для int-буферов — не NUL-строк; mSLen тут не используется)
+func zQPutRange(dst: int, src: int, start: int, stop: int) -> int
+    var len: int = stop - start
+    var i: int = 0
+    while i < len
+        poke8(dst + i, peek8(src + start + i))
+        i = i + 1
+    end
+    poke8(dst + i, 0)
+    return len
 end
 
 func sAddChar(dst: int, c: int) -> int
@@ -619,6 +709,18 @@ func sHas(p: int, n: int, prefix: int) -> int
     return 1
 end
 
+# p[0..n) содержит символ ch? (в отличие от sHas — «где угодно», а не «начинается с»)
+func sHasChar(p: int, n: int, ch: int) -> int
+    var i: int = 0
+    while i < n
+        if peek8(p + i) == ch
+            return 1
+        end
+        i = i + 1
+    end
+    return 0
+end
+
 # Drops the last component of an in-place path buffer (std::filesystem
 # path::operator.. handling for lexically_normal).
 func popLast(p: int) -> int
@@ -707,7 +809,7 @@ func cmdNew(projectName: int, libMode: int) -> int
         return 1
     end
     sSet(&gTmp, &gProj)
-    sAdd(&gTmp, "/exe")
+    sAdd(&gTmp, "/target")
     if zMkdir(&gTmp) != 0
         errLine(zioErr())
         return 1
@@ -749,7 +851,7 @@ func cmdNew(projectName: int, libMode: int) -> int
     zOut(wsName)
     zOut("\n  ")
     zOut(projectName)
-    zOut("/exe/           - build output\n")
+    zOut("/target/         - build output\n")
     zOut("\nNext steps:\n  cd ")
     zOut(projectName)
     zOut("\n  zenith build")
@@ -1019,8 +1121,799 @@ func findOrig(cl: int) -> int
     return gLF[i]
 end
 
-func cmdBuild(libModeIn: int, bugOn: int, bugStrict: int) -> int
+# ===================== zpm: Zenith Package Manager =====================
+# Verbatim port of main.cpp (ztMakePkgDir / ztDownloadPackage /
+# ztHasPackageInstalled / ztParseWorkspaceDeps / cmdPkg). Скачивание идёт
+# через ВСТРОЕННЫЙ HTTPS-движок (httpdl-блоб src/httpdl_blob.h): DNS, TCP,
+# TLS 1.2, редиректы (<=6), проверка HTTP-статуса — всё на чистых сисколах,
+# без libc и curl. Тот же блоб кладётся в .text каждого `app linux`-объекта,
+# а C++-драйвер запускает его in-process (ztHttpDownloadBlob) — движок и
+# сообщения zenith/zenith-z побайтово совпадают.
+
+# ---- сисколы zpm (статус/каталоги/удаление; скачивание делает блоб) ----
+const ZSYS_CLOSE: int = 3        # close
+const ZSYS_STAT: int = 4         # stat (st_size в zFileSize)
+const ZSYS_OPEN: int = 2         # open (zListDirs, zIsGzip)
+const ZSYS_FTRUNCATE: int = 77  # ftruncate (x86-64)
+const ZSYS_READ: int = 0         # read (zIsGzip: gzip-магия)
+const ZSYS_UNLINK: int = 87      # unlink (мусорный частичный файл)
+const ZSYS_RMDIR: int = 84       # rmdir (пустой фантомный каталог)
+const ZSYS_GETDENTS64: int = 217 # getdents64 (zListDirs)
+
+# zpm-состояние: живёт весь процесс (free — билдин кодогена, не зовём)
+var gPkgDir: [4096]int     # ztPkgDirPath: cwd/.zenpkg/packages/<id>
+var gPkgOut: [4096]int     # путь tarball'а
+var gPkgUrl: [4096]int     # github.com/id/<id>/archive/refs/tags/<ver>.tar.gz
+var gPkgName: [4096]int    # имя из spec команды install
+var gPkgVer: [4096]int     # версия из spec команды install
+var gPkgOwner: [4096]int   # владелец из spec "ns:name@ver" ("" -> "id")
+var gPkgMeta: [4096]int    # временный файл метаданных релиза (latest)
+var gPkgList: [256]int     # каталоги .zenpkg/packages для `pkg list`
+var gDepLine: [4096]int    # строка [deps] при разборе workspace.zen
+var gDepName: [64]int      # [deps]: имена (указатели на свежие буферы)
+var gDepVer: [64]int       # [deps]: версии
+var gDepOwner: [64]int     # [deps]: владелец из "ns:name" ("" -> "id")
+var gDepN: int = 0
+
+# pkgObjFiles: пути к .o неиспользуемых пакетов (как main.cpp:1200 pkgObjFiles)
+var gPkgObjFiles: [64]int
+var gPkgObjN: int = 0
+
+# usedPkgNames: множество имён пакетов, встречающихся в `use` (main.cpp:1027)
+var gUsedPkgName: [64]int
+var gUsedPkgN: int = 0
+
+# свежая NUL-копия src (gTLine/gDepLine переиспользуются — копии обязательны)
+func ztStrDup(src: int) -> int
+    var n: int = mSLen(src)
+    var p: int = alloc(n + 1)
+    var i: int = 0
+    while i < n
+        poke8(p + i, peek8(src + i))
+        i = i + 1
+    end
+    poke8(p + n, 0)
+    return p
+end
+
+# размер файла: stat(2); st_size на x86-64 glibc — смещение 48 (раскладка
+# та же, что у st_mtime=88 в zMTime, src/zio.z:479); -1 при ошибке
+func zFileSize(path: int) -> int
+    if sys3(ZSYS_STAT, path, zioStat(), 0) != 0
+        return 0 - 1
+    end
+    var buf: int = zioStat()
+    var lo: int = peek32(buf + 48)
+    var hi: int = peek32(buf + 52)
+    return hi * 4294967296 + lo
+end
+
+# Полное скачивание через ВСТРОЕННЫЙ HTTPS-движок (httpdl-блоб): DNS, TCP,
+# TLS 1.2, редиректы (<=6), проверка HTTP-статуса — на чистых сисколах.
+# 1 — успех; движок вернул <0 при любой ошибке (-5 = не-2xx или исчерпаны
+# редиректы — мусор в файл НЕ пишется).
+func ztHttpDownload(urlStr: int, outPath: int) -> int
+    if http_download(urlStr, outPath) == 0
+        return 1
+    end
+    return 0
+end
+
+# путь cwd/.zenpkg/packages/<id> в gPkgDir (без создания каталогов —
+# имитация operator/ в ztHasPackageInstalled, main.cpp:755)
+func ztPkgDirPath(pkgId: int) -> int
+    var cwd: int = zCwdStr()
+    if cwd == 0
+        sSet(&gPkgDir, "")
+    else
+        sSet(&gPkgDir, cwd)
+    end
+    sAdd(&gPkgDir, "/.zenpkg/packages/")
+    sAdd(&gPkgDir, pkgId)
+    return &gPkgDir
+end
+
+# ztMakePkgDir (main.cpp:707): путь + create_directories (zMkdir создаёт
+# и родителей); путь остаётся в gPkgDir
+func ztMakePkgDir(pkgId: int) -> int
+    ztPkgDirPath(pkgId)
+    zMkdir(&gPkgDir)
+    return &gPkgDir
+end
+
+# tarball засчитывается только с gzip-магией 1f 8b: битые старые загрузки
+# (HTML страницы ошибки/редиректа, записанный вместо архива) не должны
+# выглядеть «установленным» навсегда (как ztIsGzipFile в main.cpp)
+func zIsGzip(path: int) -> int
+    var fd: int = sys3(ZSYS_OPEN, path, 0, 0)
+    if fd < 0
+        return 0
+    end
+    var b: int = alloc(2)
+    var n: int = sys3(ZSYS_READ, fd, b, 2)
+    sys1(ZSYS_CLOSE, fd)
+    if n != 2
+        return 0
+    end
+    if peek8(b) == 31 && peek8(b + 1) == 139
+        return 1
+    end
+    return 0
+end
+
+# установлен ли пакет: tar.gz (с gzip-магией) или распакованный каталог
+# (main.cpp:754). version=="latest" сначала резолвится в реальный тег
+# релиза (Releases API) — файл при этом сохраняется/проверяется по нему же:
+# иначе «latest» всегда смотрел один и тот же фиксированный "<pkg>-latest.tar.gz"
+# и автоматическое обновление не срабатывало.
+func ztHasPackageInstalled(pkgId: int, version: int, owner: int) -> int
+    var v: int = version
+    if sEq(version, "latest") == 1
+        var tb: int = alloc(256)
+        var ow: int = owner
+        if ow == 0 || mSLen(ow) == 0
+            ow = "id"
+        end
+        if ztResolveLatestTag(ow, pkgId, tb) == 1
+            v = tb
+        else
+            # релиза нет / нет сети — считаем пакет неустановленным
+            return 0
+        end
+    end
+    var dir: int = ztPkgDirPath(pkgId)
+    sSet(&gPkgOut, dir)
+    sAdd(&gPkgOut, "/")
+    sAdd(&gPkgOut, pkgId)
+    sAdd(&gPkgOut, "-")
+    sAdd(&gPkgOut, v)
+    sAdd(&gPkgOut, ".tar.gz")
+    if zExists(&gPkgOut) == 1 && zIsGzip(&gPkgOut) == 1
+        return 1
+    end
+    sSet(&gPkgOut, dir)
+    sAdd(&gPkgOut, "/")
+    sAdd(&gPkgOut, pkgId)
+    if zExists(&gPkgOut) == 1
+        return 1
+    end
+    return 0
+end
+
+# Резолвит реальный тег последнего релиза через GitHub Releases API
+# (api.github.com/.../releases/latest; User-Agent: zenith уже шлётся блобом).
+# 1 — тег записан в outTag; 0 — релиза нет / ошибка сети.
+func ztResolveLatestTag(owner: int, repo: int, outTag: int) -> int
+    var dir: int = ztPkgDirPath(repo)
+    sSet(&gPkgMeta, dir)
+    sAdd(&gPkgMeta, "/_rel.json")
+    sSet(&gPkgUrl, "https://api.github.com/repos/")
+    sAdd(&gPkgUrl, owner)
+    sAdd(&gPkgUrl, "/")
+    sAdd(&gPkgUrl, repo)
+    sAdd(&gPkgUrl, "/releases/latest")
+    if ztHttpDownload(&gPkgUrl, &gPkgMeta) == 0
+        sys1(ZSYS_UNLINK, &gPkgMeta)
+        return 0
+    end
+    var n: int = 0
+    var buf: int = zReadFileQuiet(&gPkgMeta, &n)
+    sys1(ZSYS_UNLINK, &gPkgMeta)
+    if n <= 0
+        return 0
+    end
+    # найти "tag_name", затем ':' , открывающую '"', и скопировать значение
+    var key: int = "tag_name"
+    var kl: int = 6
+    var i: int = 0
+    var found: int = 0 - 1
+    while i + kl <= n
+        var m: int = 1
+        var j: int = 0
+        while j < kl
+            if peek8(buf + i + j) != peek8(key + j)
+                m = 0
+            end
+            j = j + 1
+        end
+        if m == 1
+            found = i + kl
+            break
+        end
+        i = i + 1
+    end
+    if found < 0
+        return 0
+    end
+    var p: int = found
+    while p < n && peek8(buf + p) != 58
+        p = p + 1
+    end
+    if p >= n
+        return 0
+    end
+    p = p + 1
+    while p < n && peek8(buf + p) != 34
+        p = p + 1
+    end
+    if p >= n
+        return 0
+    end
+    p = p + 1
+    sSet(outTag, "")
+    while p < n && peek8(buf + p) != 34
+        sAddChar(outTag, peek8(buf + p))
+        p = p + 1
+    end
+    if mSLen(outTag) == 0
+        return 0
+    end
+    return 1
+end
+
+# ztDownloadPackage (main.cpp): URL, путь, сообщение, скачивание через
+# встроенный движок, чистка следов неудачи, проверка размера.
+# owner — владелец репо из "ns:" (пустой -> "id"). version=="latest"
+# резолвится в реальный тег Releases API (п.2). 1 — пакет положен.
+func ztDownloadPackage(pkgId: int, version: int, owner: int) -> int
+    var dir: int = ztMakePkgDir(pkgId)
+    var ow: int = owner
+    if ow == 0 || mSLen(ow) == 0
+        ow = "id"
+    end
+    var tag: int = version
+    if sEq(version, "latest") == 1
+        var tb: int = alloc(256)
+        if ztResolveLatestTag(ow, pkgId, tb) == 1
+            tag = tb
+        else
+            sys1(ZSYS_RMDIR, dir)
+            return 0
+        end
+    end
+    sSet(&gPkgUrl, "https://github.com/")
+    sAdd(&gPkgUrl, ow)
+    sAdd(&gPkgUrl, "/")
+    sAdd(&gPkgUrl, pkgId)
+    sAdd(&gPkgUrl, "/archive/refs/tags/")
+    sAdd(&gPkgUrl, tag)
+    sAdd(&gPkgUrl, ".tar.gz")
+    sSet(&gPkgOut, dir)
+    sAdd(&gPkgOut, "/")
+    sAdd(&gPkgOut, pkgId)
+    sAdd(&gPkgOut, "-")
+    sAdd(&gPkgOut, tag)
+    sAdd(&gPkgOut, ".tar.gz")
+    # строка — побайтово как в main.cpp
+    sSet(&gMsg, "zpm: downloading ")
+    sAdd(&gMsg, pkgId)
+    sAdd(&gMsg, "@")
+    sAdd(&gMsg, version)
+    sAdd(&gMsg, " via built-in HTTPS engine...")
+    oLine(&gMsg)
+    if ztHttpDownload(&gPkgUrl, &gPkgOut) == 0
+        # неудача не должна оставлять следов: возможный частичный файл и
+        # (пустой) каталог, который иначе соврёт `pkg list` (rmdir молчит
+        # на непустом каталоге — чужие версии не трогаем)
+        sys1(ZSYS_UNLINK, &gPkgOut)
+        sys1(ZSYS_RMDIR, dir)
+        return 0
+    end
+    if zFileSize(&gPkgOut) > 0
+        # п.6: распаковать архив прямо в <pkgDir> — корни use берут
+        # .zenpkg/packages/<pkg> и .../src (use_resolver.cpp:61-69), а
+        # содержимое лежит под верхним каталогом <repo>-<tag>/ (он снимается).
+        # При успехе tar.gz остаётся — ztHasPackageInstalled находит его по
+        # gzip-магии, и распакованный каталог искать не нужно.
+        if zxExtractTarGz(&gPkgOut, dir) == 0
+            sSet(&gMsg, "zpm: warning: failed to extract ")
+            sAdd(&gMsg, pkgId)
+            sAdd(&gMsg, "@")
+            sAdd(&gMsg, version)
+            eprintln(&gMsg)
+            # битый архив не должен выглядеть «установленным» навсегда:
+            # снимаем tar.gz (иначе gzip-магия соврёт); частично
+            # распакованное остаётся до переустановки, но пакет не
+            # считается установленным (проверки tar.gz/каталога <id> нет)
+            sys1(ZSYS_UNLINK, &gPkgOut)
+            sys1(ZSYS_RMDIR, dir)
+            return 0
+        end
+        return 1
+    end
+    # пустой файл после «успешной», но пустой загрузки тоже убираем (п.8)
+    sys1(ZSYS_UNLINK, &gPkgOut)
+    sys1(ZSYS_RMDIR, dir)
+    return 0
+end
+
+# ztParseWorkspaceDeps (main.cpp:760): строки [deps] вида "id:name@ver"
+# или "id:name" (без версии — "latest"). nextLine уже срезает пробелы,
+# табы, CR и комментарии; имена копируются в свежие буферы (gTLine и
+# gDepLine переиспользуются). depsCount — потолок (массивы на 64).
+func ztParseWorkspaceDeps(content: int, contentLen: int, depsCount: int) -> int
+    gDepN = 0
+    if depsCount > 64
+        depsCount = 64
+    end
+    var pos: int = 0
+    var inDeps: int = 0
+    while pos < contentLen
+        pos = nextLine(content, contentLen, pos)
+        var t: int = &gTLine
+        var l: int = mSLen(t)
+        if l > 0
+            if sEq(t, "[deps]") == 1
+                inDeps = 1
+            else
+                if peek8(t) == 91
+                    # новый заголовок секции закрывает [deps] (main.cpp:776)
+                    inDeps = 0
+                else
+                    if inDeps == 1 && gDepN < depsCount
+                        # "id:name[@ver]" | "name@ver" | "id:name" | "name"
+                        var at: int = 0 - 1
+                        var colon: int = 0 - 1
+                        var i: int = 0
+                        while i < l
+                            if peek8(t + i) == 64 && at < 0
+                                at = i
+                            end
+                            if peek8(t + i) == 58 && colon < 0
+                                colon = i
+                            end
+                            i = i + 1
+                        end
+                        if at >= 0
+                            # "id:name@ver" | "name@ver": владелец до ':', имя до '@'
+                            var ns: int = 0
+                            var ow: int = 0 - 1
+                            if colon >= 0 && colon < at
+                                ns = colon + 1
+                                ow = colon
+                            end
+                            sSet(&gDepLine, "")
+                            if ow >= 0
+                                sAddRange(&gDepLine, t, 0, ow)
+                            end
+                            gDepOwner[gDepN] = ztStrDup(&gDepLine)
+                            sSet(&gDepLine, "")
+                            sAddRange(&gDepLine, t, ns, at)
+                            gDepName[gDepN] = ztStrDup(&gDepLine)
+                            sSet(&gDepLine, "")
+                            sAddRange(&gDepLine, t, at + 1, l)
+                            gDepVer[gDepN] = ztStrDup(&gDepLine)
+                            gDepN = gDepN + 1
+                        else if colon >= 0
+                            # "id:name" без версии -> владелец до ':', версия "latest"
+                            sSet(&gDepLine, "")
+                            sAddRange(&gDepLine, t, 0, colon)
+                            gDepOwner[gDepN] = ztStrDup(&gDepLine)
+                            sSet(&gDepLine, "")
+                            sAddRange(&gDepLine, t, colon + 1, l)
+                            gDepName[gDepN] = ztStrDup(&gDepLine)
+                            gDepVer[gDepN] = ztStrDup("latest")
+                            gDepN = gDepN + 1
+                        else
+                            # "name" без '@' и ':' -> владелец по умолчанию, версия "latest"
+                            gDepOwner[gDepN] = ztStrDup("")
+                            sSet(&gDepLine, "")
+                            sAddRange(&gDepLine, t, 0, l)
+                            gDepName[gDepN] = ztStrDup(&gDepLine)
+                            gDepVer[gDepN] = ztStrDup("latest")
+                            gDepN = gDepN + 1
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return gDepN
+end
+
+# каталог ли path? stat + S_IFDIR (для DT_UNKNOWN в zListDirs, как fs::status)
+func zIsDir(path: int) -> int
+    if sys3(ZSYS_STAT, path, zioStat(), 0) != 0
+        return 0
+    end
+    var mode: int = peek32(zioStat() + 24)
+    if (mode & 61440) == 16384
+        return 1
+    end
+    return 0
+end
+
+# каталоги в dir -> out (указатели на свежие NUL-имена); возвращает число.
+# "."/".." не выводятся (как directory_iterator в main.cpp:809); порядок —
+# сортировка как std::sort в zListZ (src/zio.z:872): вывод детерминирован
+func zListDirs(dir: int, out: int, max: int) -> int
+    var fd: int = sys3(ZSYS_OPEN, dir, 0, 0)
+    if fd < 0
+        return 0
+    end
+    var buf: int = alloc(32768)
+    var pbuf: int = alloc(4096)
+    var n: int = 0
+    var done: int = 0
+    # несколько вызовов getdents64: один батч на 32 КиБ обрезал бы большие
+    # каталоги (п.8)
+    while done == 0 && n < max
+        var cnt: int = sys3(ZSYS_GETDENTS64, fd, buf, 32768)
+        if cnt <= 0
+            done = 1
+        else
+            var pos: int = 0
+            while pos < cnt && n < max
+                # struct linux_dirent64: reclen — u16 на 16, d_type — u8 на 18,
+                # d_name с 19 (раскладка как в zListZ, src/zio.z:818)
+                var reclen: int = peek8(buf + pos + 16) + peek8(buf + pos + 17) * 256
+                if reclen <= 0
+                    done = 1
+                    break
+                end
+                var typ: int = peek8(buf + pos + 18)
+                var nm: int = buf + pos + 19
+                var isDot: int = 0
+                if peek8(nm) == 46
+                    if mSLen(nm) == 1
+                        isDot = 1
+                    end
+                    if mSLen(nm) == 2 && peek8(nm + 1) == 46
+                        isDot = 1
+                    end
+                end
+                # DT_DIR=4; DT_UNKNOWN=0 -> выясняем через stat (fs::status)
+                var isDir: int = 0
+                if typ == 4
+                    isDir = 1
+                else if typ == 0
+                    sSet(pbuf, dir)
+                    sAddChar(pbuf, 47)
+                    sAdd(pbuf, nm)
+                    if zIsDir(pbuf) == 1
+                        isDir = 1
+                    end
+                end
+                if isDot == 0 && isDir == 1
+                    var cp: int = alloc(mSLen(nm) + 1)
+                    sSet(cp, nm)
+                    poke32(out + n * 8, cp)
+                    poke32(out + n * 8 + 4, cp / 4294967296)
+                    n = n + 1
+                end
+                pos = pos + reclen
+            end
+            if n >= max
+                done = 1
+            end
+        end
+    end
+    sys1(ZSYS_CLOSE, fd)
+    var i2: int = 0
+    while i2 < n
+        var j: int = 0
+        while j + 1 < n
+            if zpStrGt(zpPtrAt(out + j * 8), zpPtrAt(out + (j + 1) * 8)) == 1
+                var a: int = zpPtrAt(out + j * 8)
+                var b: int = zpPtrAt(out + (j + 1) * 8)
+                poke32(out + j * 8, b)
+                poke32(out + j * 8 + 4, b / 4294967296)
+                poke32(out + (j + 1) * 8, a)
+                poke32(out + (j + 1) * 8 + 4, a / 4294967296)
+            end
+            j = j + 1
+        end
+        i2 = i2 + 1
+    end
+    return n
+end
+
+# zpm package manager: zenith pkg [list] [install <id>[@version]]
+# (как cmdPkg в main.cpp:803)
+# ztSaveWorkspaceDep (п.7 --save): добавляет <spec> (id[@ver]) в секцию
+# [deps] workspace.zen и сохраняет файл обратно. Спека уже есть в секции —
+# просто возвращаем 0 (idempotent). Возврат: 0 = ок, 1 = ошибка.
+func ztSaveWorkspaceDep(spec: int) -> int
+    var wsPath: int = zCwdStr()
+    sSet(&gTmp, wsPath)
+    sAdd(&gTmp, "/workspace.zen")
+    var wlen: int = 0
+    var wf: int = zReadFileQuiet(&gTmp, &wlen)
+    if wlen <= 0
+        return 1
+    end
+    var slen: int = mSLen(spec)
+    var pos: int = 0
+    var inDeps: int = 0
+    var sawDeps: int = 0
+    var insertPos: int = wlen
+    var found: int = 0
+    while pos < wlen
+        var e: int = pos
+        while e < wlen && peek8(wf + e) != 10
+            e = e + 1
+        end
+        var st: int = pos
+        while st < e && (peek8(wf + st) == 32 || peek8(wf + st) == 9 || peek8(wf + st) == 13)
+            st = st + 1
+        end
+        var en: int = e
+        while en > st && (peek8(wf + en - 1) == 32 || peek8(wf + en - 1) == 9 || peek8(wf + en - 1) == 13)
+            en = en - 1
+        end
+        var tl: int = en - st
+        var isHdr: int = 0
+        var isDeps: int = 0
+        if tl > 0
+            if peek8(wf + st) == 91
+                isHdr = 1
+                if tl == 6
+                    if peek8(wf + st) == 91 && peek8(wf + st + 1) == 100 && peek8(wf + st + 2) == 101 && peek8(wf + st + 3) == 112 && peek8(wf + st + 4) == 115 && peek8(wf + st + 5) == 93
+                        isDeps = 1
+                    end
+                end
+            end
+        end
+        if isHdr == 1
+            if inDeps == 1
+                insertPos = pos
+            end
+            inDeps = isDeps
+            if isDeps == 1
+                sawDeps = 1
+            end
+        end
+        if inDeps == 1 && isHdr == 0
+            var eq: int = 1
+            var kk: int = 0
+            if tl == slen
+                while kk < slen
+                    if peek8(wf + st + kk) != peek8(spec + kk)
+                        eq = 0
+                    end
+                    kk = kk + 1
+                end
+            else
+                eq = 0
+            end
+            if eq == 1
+                found = 1
+            end
+        end
+        if e < wlen
+            pos = e + 1
+        else
+            pos = wlen
+        end
+    end
+    if found == 1
+        return 0
+    end
+    # текст вставляемой строки: при первом сохранении — с заголовком [deps]
+    var textBuf: int = alloc(32 + slen)
+    var textN: int = 0
+    if sawDeps == 0
+        poke8(textBuf + textN, 91)
+        textN = textN + 1
+        poke8(textBuf + textN, 100)
+        textN = textN + 1
+        poke8(textBuf + textN, 101)
+        textN = textN + 1
+        poke8(textBuf + textN, 112)
+        textN = textN + 1
+        poke8(textBuf + textN, 115)
+        textN = textN + 1
+        poke8(textBuf + textN, 93)
+        textN = textN + 1
+        poke8(textBuf + textN, 10)
+        textN = textN + 1
+        var jj: int = 0
+        while jj < slen
+            poke8(textBuf + textN, peek8(spec + jj))
+            textN = textN + 1
+            jj = jj + 1
+        end
+        poke8(textBuf + textN, 10)
+        textN = textN + 1
+    else
+        var jj2: int = 0
+        while jj2 < slen
+            poke8(textBuf + textN, peek8(spec + jj2))
+            textN = textN + 1
+            jj2 = jj2 + 1
+        end
+        poke8(textBuf + textN, 10)
+        textN = textN + 1
+    end
+    var newBuf: int = alloc(wlen + textN + 16)
+    var newN: int = 0
+    var n1: int = zQPutRange(newBuf, wf, 0, insertPos)
+    newN = n1
+    if newN > 0
+        if peek8(newBuf + newN - 1) != 10
+            poke8(newBuf + newN, 10)
+            newN = newN + 1
+        end
+    end
+    var i2: int = 0
+    while i2 < textN
+        poke8(newBuf + newN, peek8(textBuf + i2))
+        newN = newN + 1
+        i2 = i2 + 1
+    end
+    if insertPos < wlen
+        var n3: int = zQPutRange(newBuf, wf, insertPos, wlen)
+        newN = newN + n3
+    end
+    if zWriteFile(&gTmp, newBuf, newN) != 0
+        return 1
+    end
+    return 0
+end
+
+func cmdPkg(args: int, argsN: int) -> int
+    if argsN == 0 || sEq(peek(args), "list") == 1
+        oLine("zpm (Zenith Package Manager)")
+        oLine("Installed packages:")
+        var cwd: int = zCwdStr()
+        var root: int = &gDepLine
+        if cwd == 0
+            sSet(root, "")
+        else
+            sSet(root, cwd)
+        end
+        sAdd(root, "/.zenpkg/packages")
+        if zExists(root) == 0
+            oLine("  (none)")
+            return 0
+        end
+        # пустой существующий каталог молчит — как directory_iterator
+        # (main.cpp:808-816: "(none)" только когда корня нет)
+        var cnt: int = zListDirs(root, &gPkgList, 256)
+        var i: int = 0
+        while i < cnt
+            sSet(&gMsg, "  ")
+            sAdd(&gMsg, gPkgList[i])
+            oLine(&gMsg)
+            i = i + 1
+        end
+        return 0
+    end
+    if sEq(peek(args), "install") == 1 && argsN > 1
+        var saveMode: int = 0
+        var ai: int = 0
+        while ai < argsN
+            if sEq(peek(args + ai * 8), "--save") == 1
+                saveMode = 1
+            end
+            ai = ai + 1
+        end
+        var spec: int = peek(args + 8)
+        # "<id>[@version]" | "ns:<id>[@version]" (main.cpp:819-831)
+        sSet(&gPkgName, spec)
+        sSet(&gPkgVer, "latest")
+        sSet(&gPkgOwner, "")
+        var at: int = 0 - 1
+        var i: int = 0
+        while peek8(spec + i) != 0
+            if peek8(spec + i) == 64 && at < 0
+                at = i
+            end
+            i = i + 1
+        end
+        var np: int = &gPkgName
+        if at >= 0
+            poke8(np + at, 0)
+            sSet(&gPkgVer, spec + at + 1)
+        end
+        var colon: int = 0 - 1
+        i = 0
+        while peek8(np + i) != 0
+            if peek8(np + i) == 58 && colon < 0
+                colon = i
+            end
+            i = i + 1
+        end
+        if colon >= 0
+            # владелец до ":", затем имя сдвигается за "ns:" (п.1).
+            # Важно: &массив + offset — арифметика по ЭЛЕМЕНТАМ, поэтому
+            # адрес кладём в int-переменную (как np), иначе poke8 пишет не туда.
+            var op: int = &gPkgOwner
+            sSet(op, np)
+            poke8(op + colon, 0)
+            sSet(&gPkgName, np + colon + 1)
+        end
+        var pkgId: int = &gPkgName
+        var fresh: int = 0
+        if ztHasPackageInstalled(pkgId, &gPkgVer, &gPkgOwner) == 0
+            if ztDownloadPackage(pkgId, &gPkgVer, &gPkgOwner) == 0
+                sSet(&gMsg, "zpm: failed to download ")
+                sAdd(&gMsg, pkgId)
+                sAdd(&gMsg, "@")
+                sAdd(&gMsg, &gPkgVer)
+                eprintln(&gMsg)
+                sSet(&gMsg, "zpm: make sure repo exists at github.com/")
+                if mSLen(&gPkgOwner) > 0
+                    sAdd(&gMsg, &gPkgOwner)
+                else
+                    sAdd(&gMsg, "id")
+                end
+                sAdd(&gMsg, "/")
+                sAdd(&gMsg, pkgId)
+                eprintln(&gMsg)
+                return 1
+            end
+            fresh = 1
+        end
+        # «installed» — только когда реально качали; иначе «already installed» (п.7)
+        if fresh == 1
+            sSet(&gMsg, "zpm: installed ")
+        else
+            sSet(&gMsg, "zpm: already installed ")
+        end
+        sAdd(&gMsg, pkgId)
+        sAdd(&gMsg, "@")
+        sAdd(&gMsg, &gPkgVer)
+        oLine(&gMsg)
+        if saveMode == 1
+            var srcRc: int = ztSaveWorkspaceDep(spec)
+            if srcRc != 0
+                sSet(&gMsg, "zpm: could not save ")
+                sAdd(&gMsg, spec)
+                sAdd(&gMsg, " to workspace.zen")
+                eprintln(&gMsg)
+                return 1
+            end
+            sSet(&gMsg, "zpm: saved ")
+            sAdd(&gMsg, spec)
+            sAdd(&gMsg, " to workspace.zen")
+            oLine(&gMsg)
+        end
+        return 0
+    end
+    eprintln("zpm usage: zenith pkg [list] [install <id>[@version]]")
+    return 1
+end
+
+# Уровни оптимизации для `zenith build` (--ir/--ir-ssa: флаги -3r/-3d/-3s).
+var gCmdOptR: int = -1
+var gCmdOptS: int = 0
+var gCmdOptD: int = 0
+
+func cmdBuild(libModeIn: int, bugOn: int, bugStrict: int, argc: int, argv: int) -> int
     var libMode: int = libModeIn
+    var bCmd: int = 2
+    while bCmd < argc
+        var a: int = peek(argv + bCmd * 8)
+        if sEq(a, "-3r") || sEq(a, "--3r")
+            gCmdOptR = 3
+        else if sEq(a, "-2r") || sEq(a, "--2r")
+            gCmdOptR = 2
+        else if sEq(a, "-1r") || sEq(a, "--1r")
+            gCmdOptR = 1
+        else if sEq(a, "-0r") || sEq(a, "--0r")
+            gCmdOptR = 0
+        else if sEq(a, "--speed")
+            gCmdOptS = 3
+        else if sEq(a, "-3s") || sEq(a, "--3s")
+            gCmdOptS = 3
+        else if sEq(a, "-2s") || sEq(a, "--2s")
+            gCmdOptS = 2
+        else if sEq(a, "-1s") || sEq(a, "--1s")
+            gCmdOptS = 1
+        else if sEq(a, "-0s") || sEq(a, "--0s")
+            gCmdOptS = 0
+        else if sEq(a, "-3d") || sEq(a, "--3d")
+            gCmdOptD = 3
+        else if sEq(a, "-2d") || sEq(a, "--2d")
+            gCmdOptD = 2
+        else if sEq(a, "-1d") || sEq(a, "--1d")
+            gCmdOptD = 1
+        else if sEq(a, "-0d") || sEq(a, "--0d")
+            gCmdOptD = 0
+        end
+        bCmd = bCmd + 1
+    end
     var platformLinux: int = 1
 
     # ---- workspace.zen ----
@@ -1042,26 +1935,36 @@ func cmdBuild(libModeIn: int, bugOn: int, bugStrict: int) -> int
 
     gDirN = 0
     var pos: int = 0
+    var inDepSec: int = 0
     while pos < wlen
         pos = nextLine(wf, wlen, pos)
         if mSLen(&gTLine) > 0
-            if sEq(&gTLine, "output dll")
+            if sEq(&gTLine, "output dll") == 1
                 libMode = 1
-            else
-                if sEq(&gTLine, "platform linux")
-                    platformLinux = 1
+            else if sEq(&gTLine, "platform linux") == 1
+                platformLinux = 1
+            else if sEq(&gTLine, "platform windows") == 1
+                platformLinux = 0
+            else if peek8(&gTLine) == 91
+                # заголовок секции: [deps] открывает её, любой другой — закрывает
+                if sEq(&gTLine, "[deps]") == 1
+                    inDepSec = 1
                 else
-                    if sEq(&gTLine, "platform windows")
-                        platformLinux = 0
-                    else
-                        if gDirN >= 0 && gDirN < 64
-                            var d: int = alloc(4096)
-                            if d != 0
-                                sSet(d, &gTLine)
-                                gDirs[gDirN] = d
-                                gDirN = gDirN + 1
-                            end
-                        end
+                    inDepSec = 0
+                end
+            else if inDepSec == 1
+                # строка внутри [deps] — спецификация пакета, не каталог исходников
+            else if sHasChar(&gTLine, mSLen(&gTLine), 58) == 1
+                # dep-спека id:name[@ver] (содержит ':') — пропускаем, как C++ (find(':'))
+            else if peek8(&gTLine) == 35
+                # комментарий
+            else
+                if gDirN < 64
+                    var d: int = alloc(4096)
+                    if d != 0
+                        sSet(d, &gTLine)
+                        gDirs[gDirN] = d
+                        gDirN = gDirN + 1
                     end
                 end
             end
@@ -1073,13 +1976,8 @@ func cmdBuild(libModeIn: int, bugOn: int, bugStrict: int) -> int
     if gDirN > 64
         gDirN = 64
     end
-    if gDirN == 0
-        eprintln("Error: no source directories listed in workspace.zen")
-        eprintln("Add directory names to workspace.zen, one per line.")
-        return 1
-    end
 
-    # ---- collect every .z file in the listed directories ----
+    # ---- collect every .z file in the listed directories (moved up for used-pkg detection) ----
     gFileN = 0
     var di: int = 0
     while di < gDirN
@@ -1108,6 +2006,340 @@ func cmdBuild(libModeIn: int, bugOn: int, bugStrict: int) -> int
     if gFileN == 0
         eprintln("Error: no .z files found in source directories")
         return 1
+    end
+    # ---- zpm: установка зависимостей из [deps] (main.cpp cmdBuild:931-949) ----
+    var depsN: int = ztParseWorkspaceDeps(wf, wlen, 64)
+    if depsN > 0
+        sSet(&gMsg, "zpm: resolving ")
+        sAddInt(&gMsg, depsN)
+        sAdd(&gMsg, " dependency(ies)...")
+        oLine(&gMsg)
+        var dk: int = 0
+        while dk < depsN
+            var dName: int = gDepName[dk]
+            var dVer: int = gDepVer[dk]
+            var dOwner: int = gDepOwner[dk]
+            sSet(&gMsg, "zpm: checking ")
+            sAdd(&gMsg, dName)
+            sAdd(&gMsg, "@")
+            sAdd(&gMsg, dVer)
+            oLine(&gMsg)
+            if ztHasPackageInstalled(dName, dVer, dOwner) == 0
+                if ztDownloadPackage(dName, dVer, dOwner) == 0
+                    sSet(&gMsg, "zpm: warning: could not download ")
+                    sAdd(&gMsg, dName)
+                    sAdd(&gMsg, "@")
+                    sAdd(&gMsg, dVer)
+                    eprintln(&gMsg)
+                else
+                    sSet(&gMsg, "zpm: installed ")
+                    sAdd(&gMsg, dName)
+                    sAdd(&gMsg, "@")
+                    sAdd(&gMsg, dVer)
+                    oLine(&gMsg)
+                end
+            else
+                sSet(&gMsg, "zpm: ")
+                sAdd(&gMsg, dName)
+                sAdd(&gMsg, "@")
+                sAdd(&gMsg, dVer)
+                sAdd(&gMsg, " already installed")
+                oLine(&gMsg)
+            end
+            dk = dk + 1
+        end
+    end
+
+    # ---- detect used packages: scan project files for `use <module>` (main.cpp:1025-1050) ----
+    gUsedPkgN = 0
+    var fi: int = 0
+    while fi < gFileN
+        var file: int = gFiles[fi]
+        var cl: int = 0
+        var c: int = zReadFileQuiet(file, &cl)
+        if cl > 0
+            var p2: int = 0
+            while p2 < cl
+                var e: int = p2
+                while e < cl && peek8(c + e) != 10
+                    e = e + 1
+                end
+                var st: int = p2
+                while st < e && (peek8(c + st) == 32 || peek8(c + st) == 9)
+                    st = st + 1
+                end
+                var tlen: int = e - st
+                if tlen > 4
+                    sSet(&gTLine, "")
+                    sAddRange(&gTLine, c, st, e)
+                    # check for `use ` at start of trimmed line
+                    var hasUse: int = 0
+                    if sHas(&gTLine, mSLen(&gTLine), "use ") == 1
+                        hasUse = 1
+                    end
+                    if hasUse == 1
+                        # extract module name after `use `
+                        var usePtr: int = 0
+                        var useLen: int = 0
+                        var k: int = 0
+                        while k < mSLen(&gTLine) && (peek8(&gTLine + k) == 32 || peek8(&gTLine + k) == 9)
+                            k = k + 1
+                        end
+                        if k + 4 <= mSLen(&gTLine)
+                            var match: int = 1
+                            var j: int = 0
+                            while j < 4
+                                if peek8(&gTLine + k + j) != peek8("use " + j)
+                                    match = 0
+                                end
+                                j = j + 1
+                            end
+                            if match == 1
+                                usePtr = &gTLine + k + 4
+                                useLen = mSLen(&gTLine) - k - 4
+                                # ведущие пробелы модуля срезаем как C++
+                                # (mod.find_first_not_of(" \t\r\n") в main.cpp)
+                                var ls: int = 0
+                                while ls < useLen && (peek8(usePtr + ls) == 32 || peek8(usePtr + ls) == 9 || peek8(usePtr + ls) == 13)
+                                    ls = ls + 1
+                                end
+                                usePtr = usePtr + ls
+                                useLen = useLen - ls
+                                # trim trailing whitespace and comments
+                                while useLen > 0
+                                    var ch: int = peek8(usePtr + useLen - 1)
+                                    if ch == 32 || ch == 9 || ch == 13
+                                        useLen = useLen - 1
+                                    else
+                                        break
+                                    end
+                                end
+                                var hashPos: int = 0 - 1
+                                var u: int = 0
+                                while u < useLen
+                                    if peek8(usePtr + u) == 35
+                                        hashPos = u
+                                        break
+                                    end
+                                    u = u + 1
+                                end
+                                if hashPos >= 0
+                                    useLen = hashPos
+                                    while useLen > 0 && (peek8(usePtr + useLen - 1) == 32 || peek8(usePtr + useLen - 1) == 9)
+                                        useLen = useLen - 1
+                                    end
+                                end
+                                # check if this module matches any dep name
+                                var di2: int = 0
+                                while di2 < gDepN
+                                    var dName: int = gDepName[di2]
+                                    var dNameLen: int = mSLen(dName)
+                                    if useLen >= dNameLen
+                                        var match2: int = 1
+                                        var u2: int = 0
+                                        while u2 < dNameLen
+                                            if peek8(usePtr + u2) != peek8(dName + u2)
+                                                match2 = 0
+                                            end
+                                            u2 = u2 + 1
+                                        end
+                                        if match2 == 1
+                                            # check if already in used list
+                                            var already: int = 0
+                                            var ui: int = 0
+                                            while ui < gUsedPkgN
+                                                var un: int = gUsedPkgName[ui]
+                                                var unLen: int = mSLen(un)
+                                                if unLen == dNameLen
+                                                    var eq: int = 1
+                                                    var u3: int = 0
+                                                    while u3 < unLen
+                                                        if peek8(un + u3) != peek8(dName + u3)
+                                                            eq = 0
+                                                        end
+                                                        u3 = u3 + 1
+                                                    end
+                                                    if eq == 1
+                                                        already = 1
+                                                    end
+                                                end
+                                                ui = ui + 1
+                                            end
+                                            if already == 0 && gUsedPkgN < 64
+                                                gUsedPkgName[gUsedPkgN] = ztStrDup(dName)
+                                                gUsedPkgN = gUsedPkgN + 1
+                                            end
+                                        end
+                                    end
+                                    di2 = di2 + 1
+                                end
+                            end
+                        end
+                    end
+                end
+                if e < cl
+                    p2 = e + 1
+                else
+                    p2 = cl + 1
+                end
+            end
+        end
+        fi = fi + 1
+    end
+
+
+
+    # ---- zpm: compile unused packages with --obj (main.cpp:1199-1245) ----
+    gPkgObjN = 0
+    # пакетный mCodegen временно включает --obj и подменяет app-тип;
+    # сохраняем параметры основной программы, иначе финальный кодоген
+    # соберёт ET_REL вместо исполняемого файла
+    var projObj: int = gProgObj
+    var projKo: int = gProgKo
+    var projLib: int = gProgLib
+    var projAppType: int = gH[H_APPTYPE]
+    var pk: int = 0
+    while pk < gDepN
+        var pkgName: int = gDepName[pk]
+        var pkgVer: int = gDepVer[pk]
+        # check if package is used via `use`
+        var isUsed: int = 0
+        var ui: int = 0
+        while ui < gUsedPkgN
+            var un: int = gUsedPkgName[ui]
+            var unLen: int = mSLen(un)
+            var pnLen: int = mSLen(pkgName)
+            if unLen == pnLen
+                var eq: int = 1
+                var u2: int = 0
+                while u2 < unLen
+                    if peek8(un + u2) != peek8(pkgName + u2)
+                        eq = 0
+                    end
+                    u2 = u2 + 1
+                end
+                if eq == 1
+                    isUsed = 1
+                end
+            end
+            ui = ui + 1
+        end
+        if isUsed == 1
+            # Package is used via `use`: source already spliced by expandUseDirectives
+            pk = pk + 1
+            continue
+        end
+        # Package not used: compile with --obj and link
+        # pkgDir = cwd/.zenpkg/packages/<pkgName>
+        sSet(&gPkgDir, zCwdStr())
+        sAdd(&gPkgDir, "/.zenpkg/packages/")
+        sAdd(&gPkgDir, pkgName)
+        var pkgDir: int = ztStrDup(&gPkgDir)
+        # pkgSrcDir = pkgDir/src (try src subdir first, then package root)
+        sSet(&gTmp, pkgDir)
+        sAdd(&gTmp, "/src")
+        var pkgSrcDir: int = ztStrDup(&gTmp)
+        if zExists(pkgSrcDir) == 0
+            pkgSrcDir = pkgDir
+        end
+        # list .z files in pkgSrcDir
+        var pkgFileBuf: int = alloc(64 * 8)
+        var pkgFileN: int = zListZ(pkgSrcDir, pkgFileBuf, 64)
+        var pfi: int = 0
+        while pfi < pkgFileN
+            var pkgFile: int = zpPtrAt(pkgFileBuf + pfi * 8)
+            # objPath = pkgDir/<stem>.o
+            var stem: int = stemOf(pkgFile)
+            sSet(&gPkgOut, pkgDir)
+            sAddChar(&gPkgOut, 47)
+            sAdd(&gPkgOut, stem)
+            sAdd(&gPkgOut, ".o")
+            var objPath: int = ztStrDup(&gPkgOut)
+            # Compile package file with --obj
+            var pkgContentLen: int = 0
+            var pkgContent: int = zReadFileQuiet(pkgFile, &pkgContentLen)
+            if pkgContentLen > 0
+                var pkgPrc: int = parseRun(pkgContent, pkgContentLen)
+                if pkgPrc == 0
+                    gProgObj = 1
+                    gProgKo = 1
+                    gProgLib = 0
+                    # detect app type from package file
+                    var pkgAppTypeBuf: int = alloc(64)
+                    var hasApp: int = zScanAppType(pkgContent, pkgContentLen, pkgAppTypeBuf, 64)
+                    if hasApp == 1
+                        var appT: int = pkgAppTypeBuf
+                        var appLen: int = mSLen(appT)
+                        var isLinux: int = 0
+                        if appLen == 5
+                            var match: int = 1
+                            var j: int = 0
+                            while j < 5
+                                if peek8(appT + j) != peek8("linux" + j)
+                                    match = 0
+                                end
+                                j = j + 1
+                            end
+                            if match == 1
+                                isLinux = 1
+                            end
+                        end
+                        if appLen == 7
+                            var match: int = 1
+                            var j: int = 0
+                            while j < 7
+                                if peek8(appT + j) != peek8("console" + j)
+                                    match = 0
+                                end
+                                j = j + 1
+                            end
+                            if match == 1
+                                isLinux = 1
+                            end
+                        end
+                        if isLinux == 1
+                            gH[H_APPTYPE] = 8  # APP_LINUX
+                        else
+                            gH[H_APPTYPE] = 0  # APP_CONSOLE
+                        end
+                    else
+                        # use project app type
+                        gH[H_APPTYPE] = projAppType
+                    end
+                    var compilerPath: int = zExeDirStr()
+                    if mCodegen(&gPkgOut, compilerPath, 0, 0) == 0
+                        if gPkgObjN < 64
+                            gPkgObjFiles[gPkgObjN] = objPath
+                            gPkgObjN = gPkgObjN + 1
+                            sSet(&gMsg, "zpm: compiled package ")
+                            sAdd(&gMsg, pkgName)
+                            sAdd(&gMsg, " -> ")
+                            sAdd(&gMsg, objPath)
+                            oLine(&gMsg)
+                        end
+                    else
+                        sSet(&gMsg, "zpm: codegen error for package ")
+                        sAdd(&gMsg, pkgName)
+                        sAdd(&gMsg, ": ")
+                        sAdd(&gMsg, zioErr())
+                        eprintln(&gMsg)
+                    end
+                    # вернуть режим вывода основной программы
+                    gProgObj = projObj
+                    gProgKo = projKo
+                    gProgLib = projLib
+                    gH[H_APPTYPE] = projAppType
+                else
+                    sSet(&gMsg, "zpm: parse error in package ")
+                    sAdd(&gMsg, pkgName)
+                    sAdd(&gMsg, ": ")
+                    sAdd(&gMsg, parseErrMsg())
+                    eprintln(&gMsg)
+                end
+            end
+            pfi = pfi + 1
+        end
+        pk = pk + 1
     end
 
     # ---- hoist the `app` directive to the top of the concatenation ----
@@ -1273,35 +2505,6 @@ func cmdBuild(libModeIn: int, bugOn: int, bugStrict: int) -> int
             return 0
         end
 
-        # ---- pack every DLL into <exe>/libs/libs.dll (ZLIBS container) ----
-        sSet(&gTmp, compilerPath)
-        sAdd(&gTmp, "/libs")
-        zMkdir(&gTmp)
-        sAdd(&gTmp, "/libs.dll")
-        var blob: int = zBlobNew()
-        zBlobBytes(blob, "ZLIBS", 5)
-        zBlobBytes(blob, &gPad, 3)
-        zBlobU32(blob, gBinN)
-        var bi: int = 0
-        while bi < gBinN
-            zBlobU32(blob, mSLen(gBinName[bi]))
-            zBlobBytes(blob, gBinName[bi], mSLen(gBinName[bi]))
-            zBlobU32(blob, gBinLen[bi])
-            zBlobBytes(blob, gBinData[bi], gBinLen[bi])
-            bi = bi + 1
-        end
-        if zBlobWrite(blob, &gTmp) != 0
-            eprintln("Error: cannot create libs.dll")
-            zBlobFree()
-            return 1
-        end
-        zBlobFree()
-        sSet(&gMsg, "Packed ")
-        sAddInt(&gMsg, gBinN)
-        sAdd(&gMsg, " DLLs into ")
-        sAdd(&gMsg, &gTmp)
-        oLine(&gMsg)
-
         fi = 0
         while fi < gFileN
             sSet(&gLibName, "libs_")
@@ -1320,7 +2523,7 @@ func cmdBuild(libModeIn: int, bugOn: int, bugStrict: int) -> int
 
     # ---- non-lib: concatenate every file into one compilation unit ----
     sSet(&gProj, &gDir)
-    sAdd(&gProj, "/exe")
+    sAdd(&gProj, "/target")
     zMkdir(&gProj)
 
     # NOTE: `&array + n` is element-scaled (= &array + 8*n); only adding to a
@@ -1444,7 +2647,85 @@ func cmdBuild(libModeIn: int, bugOn: int, bugStrict: int) -> int
         return 1
     end
 
-    mOptimize(prog, -1, 0, 0, 0)
+    if ssaMode == 0
+        mOptimize(prog, -1, 0, 0, 0)
+    else
+        # --ir / --ir-ssa: ZAST уходит в ssirBuild(); там-же вызывается
+        # mCodegen (main.z:284). Оптимизатор (selfhost/opt.z) — порт проходов
+        # C++ iropt.cpp — запускаем тоже (проходы работают с -3r/-3d/-3s).
+        cgSsaMode = 1
+        mOptimize(prog, gCmdOptR, gCmdOptS, gCmdOptD, 0)
+    end
+
+    # ---- zpm: линковка .o пакетов через internal mix (п.5) ----
+    # C++ (main.cpp:1377..1384) «ссылал через internal mix» — но зарегистрировать
+    # пакетные объекты в mixContext из zpm-контура не делалось: вывод был
+    # print-only. Здесь мы сами регистрируем скомпилированные пакетным mCodegen'ом
+    # .o через тот же путь, что и --cc (cgMixReset + cgMixTarget + cgMixAddObjectBytes),
+    # после чего финальный mCodegen через cgMixLayout() соберёт их в бинарник.
+    if gPkgObjN > 0
+        if gCcN == 0
+            if gCxxN == 0
+                if libModeIn == 0
+                    cgMixReset()
+                    var lMixTgt: int = MIX_FLAT
+                    var lMt: int = pAppType()
+                    if gProgKo == 1
+                        lMixTgt = MIX_KO
+                    else
+                        if lMt == APP_ARM64
+                            lMixTgt = MIX_ARM64
+                        else
+                            if lMt == APP_LINUX
+                                lMixTgt = MIX_LINUX
+                            else
+                                if gProgLib == 1 || lMt == APP_EFI || lMt == APP_CONSOLE || lMt == APP_GUI
+                                    lMixTgt = MIX_PE
+                                end
+                            end
+                        end
+                    end
+                    cgMixTarget = lMixTgt
+                    var lMixOpt: int = 1
+                    var lMixMax: int = gCmdOptR
+                    if gCmdOptS > lMixMax
+                        lMixMax = gCmdOptS
+                    end
+                    if gCmdOptD > lMixMax
+                        lMixMax = gCmdOptD
+                    end
+                    if lMixMax >= 0
+                        lMixOpt = lMixMax
+                    end
+                    cgMixCOpt = lMixOpt
+                    var lOi: int = 0
+                    while lOi < gPkgObjN
+                        var lObj: int = gPkgObjFiles[lOi]
+                        var lObjLen: int = 0
+                        var lObjBuf: int = zReadFile(lObj, &lObjLen)
+                        if lObjBuf == 0 || lObjLen <= 0
+                            sSet(&gMsg, "zpm: cannot read package object ")
+                            sAdd(&gMsg, lObj)
+                            sAdd(&gMsg, " — skip linking")
+                            oLine(&gMsg)
+                        else
+                            if cgMixAddObjectBytes(lObjBuf, lObjLen, 0, lObj) != 0
+                                sSet(&gMsg, "zpm: mix: ")
+                                sAdd(&gMsg, zMixPStr(cgMixErrStr()))
+                                eprintln(&gMsg)
+                            end
+                        end
+                        lOi = lOi + 1
+                    end
+                    if cgMixHasAny == 1
+                        if cgMixTarget == MIX_LINUX
+                            zMixFillProbes()
+                        end
+                    end
+                end
+            end
+        end
+    end
 
     var t: int = pAppType()
     if t == APP_EFI
@@ -1455,6 +2736,9 @@ func cmdBuild(libModeIn: int, bugOn: int, bugStrict: int) -> int
     end
     if t == APP_WASM
         sSet(&gOut, mkExt(&gOut, ".wasm"))
+    end
+    if t == APP_PS5 && gProgObj == 0 && gProgKo == 0
+        sSet(&gOut, mkExt(&gOut, ".self"))
     end
 
     gProgLib = combinedIsLib
@@ -1468,6 +2752,21 @@ func cmdBuild(libModeIn: int, bugOn: int, bugStrict: int) -> int
         return 1
     end
 
+    # Link package .o files into final binary using internal mix (main.cpp:1377-1384)
+    if gPkgObjN > 0
+        sSet(&gMsg, "zpm: linking ")
+        sAddInt(&gMsg, gPkgObjN)
+        sAdd(&gMsg, " package object(s) via internal mix...")
+        oLine(&gMsg)
+        var oi: int = 0
+        while oi < gPkgObjN
+            sSet(&gMsg, "  - ")
+            sAdd(&gMsg, gPkgObjFiles[oi])
+            oLine(&gMsg)
+            oi = oi + 1
+        end
+    end
+
     sSet(&gMsg, "Build successful: ")
     sAdd(&gMsg, &gOut)
     oLine(&gMsg)
@@ -1475,13 +2774,13 @@ func cmdBuild(libModeIn: int, bugOn: int, bugStrict: int) -> int
 end
 
 func printVersion() -> int
-    oLine("Zenith Compiler v2.0")
+    oLine("Zenith Compiler v0.11.0")
     oLine("Zero-dependency x86_64 Windows compiler")
     return 0
 end
 
 func printUsage() -> int
-    oLine("Zenith Compiler v2.0")
+    oLine("Zenith Compiler v0.11.0")
     oLine("Usage:")
     oLine("  zenith <input.z> -o <output>       Compile a single file")
     oLine("  zenith <input.z> -o out.hex --iso   Build bootable ISO (efi/bare/bios)")
@@ -1509,12 +2808,14 @@ func printUsage() -> int
     oLine("  App types:         set by the 'app' directive in the source, e.g.")
     oLine("                     app linux  |  app arm64  |  app stm32  |  app android")
     oLine("                     app efi | bare | bios | wasm | console | gui ...")
+    oLine("                     'app ps5' emits an ELF64 wrapped in an unsigned SCE SELF")
+    oLine("                     container (magic 54 14 F5 EE); output gets a .self extension")
     oLine("                     'app android' emits a static arm64-v8a ELF (API 21+); see")
     oLine("                     release/документация/21_android.txt")
     oLine("  zenith new <name>                   Create a new project")
     oLine("  zenith new --lib <name>             Create a new DLL project")
     oLine("  zenith build                        Build project from workspace.zen")
-    oLine("  zenith build --lib                  Build as DLL and pack into libs.dll")
+    oLine("  zenith build --lib                  Build as DLL")
     oLine("  zenith disasm <file> <start> <end>  Disassemble a VA range of a built ELF/PE")
     oLine("                                   using the built-in disassembler blob")
     oLine("                                   (--att=|AT&T, --no-addr=hide address)")
@@ -1936,7 +3237,6 @@ end
 # + soname поставщика — в таблицу, которую читает src/cg_mix.z
 func zMixProbeOne(sym: int)
     var nsym: int = zMixPStr(sym)
-    eprintln(nsym)
     var file: int = zSysProviderFile(nsym)
     if file == 0
         return
@@ -2201,6 +3501,73 @@ end
 
 # ===================== main =====================
 
+# ---- Level 1: маркер "qemu()" в исходнике активирует встроенную систему ----
+
+func zQemuMark(src: int, srcLen: int) -> int
+    var p: int = 0
+    var scanned: int = 0
+    while p < srcLen && scanned < 256
+        var ls: int = p
+        while p < srcLen && peek8(src + p) != 10
+            p = p + 1
+        end
+        var le: int = p
+        if le > ls
+            var e: int = le
+            if peek8(src + e - 1) == 13
+                e = e - 1
+            end
+            var ts: int = ls
+            while ts < e && (peek8(src + ts) == 32 || peek8(src + ts) == 9)
+                ts = ts + 1
+            end
+            var tl: int = e - ts
+            if tl >= 6 && peek8(src + ts + 0) == 113 && peek8(src + ts + 1) == 101 && peek8(src + ts + 2) == 109 && peek8(src + ts + 3) == 117 && peek8(src + ts + 4) == 40 && peek8(src + ts + 5) == 41 && (tl == 6 || peek8(src + ts + 6) == 35)
+                gQMkStart = ls
+                gQMkEnd = le
+                return 1
+            end
+            scanned = scanned + 1
+        end
+        if le == srcLen
+            break
+        end
+        p = p + 1
+    end
+    return 0
+end
+
+func zQemuRename(s: int, n: int) -> int
+    var p: int = 0
+    var done: int = 0
+    while p < n && done == 0
+        if peek8(s + p) == 102 && peek8(s + p + 1) == 117 && peek8(s + p + 2) == 110 && peek8(s + p + 3) == 99 && peek8(s + p + 4) == 32 && peek8(s + p + 5) == 109 && peek8(s + p + 6) == 97 && peek8(s + p + 7) == 105 && peek8(s + p + 8) == 110 && peek8(s + p + 9) == 40
+            poke8(s + p + 5, 113)
+            poke8(s + p + 6, 97)
+            poke8(s + p + 7, 112)
+            poke8(s + p + 8, 112)
+            done = 1
+        end
+        p = p + 1
+    end
+    return done
+end
+
+func zCountLines(s: int, n: int) -> int
+    var c: int = 0
+    var i: int = 0
+    while i < n
+        if peek8(s + i) == 10
+            c = c + 1
+        end
+        i = i + 1
+    end
+    if n > 0 && peek8(s + n - 1) != 10
+        c = c + 1
+    end
+    return c
+end
+
 func main(argc: int, argv: int) -> int
     # Static bug check controls are accepted in every mode (build, new, ...).
     var bugOn: int = 1
@@ -2265,12 +3632,16 @@ func main(argc: int, argv: int) -> int
             end
             b = b + 1
         end
-        return cmdBuild(bLib, bugOn, bugStrict)
+        return cmdBuild(bLib, bugOn, bugStrict, argc, argv)
     end
     if sEq(arg1, "disasm")
         # как в main.cpp:1218 — аргументы НАЧИНАЮТСЯ с argv[2] (argv[0] —
         # бинарник, argv[1] — само слово "disasm")
         return mDisasm(argc - 2, argv + 16)
+    end
+    if sEq(arg1, "pkg")
+        # как в main.cpp:1437 — аргументы команды начинаются с argv[2]
+        return cmdPkg(argv + 16, argc - 2)
     end
 
     # ---- single-file mode ----
@@ -2310,9 +3681,8 @@ func main(argc: int, argv: int) -> int
             embedMode = 1
         else if sEq(a, "--iso")
             isoMode = 1
-        else if sEq(a, "--ir")
-            errLine("--ir is not available here: the IR pipeline is being rewritten")
-            return 1
+        else if sEq(a, "--ir") || sEq(a, "--ir-ssa")
+            ssaMode = 1
         else if sEq(a, "--no-opt")
             noOpt = 1
         else if sEq(a, "--obj")
@@ -2355,6 +3725,36 @@ func main(argc: int, argv: int) -> int
             archOpt = 4
         else if sEq(a, "--watch")
             watchMode = 1
+        else if sEq(a, "-ring") || sEq(a, "--ring")
+            if i + 1 < argc
+                var rg: int = peek8(argv + (i + 1) * 8)
+                if rg == 48
+                    gRing = 0
+                else
+                    gRing = 3
+                end
+                i = i + 1
+            else
+                eprintln("Error: -ring requires 0 or 3")
+                return 1
+            end
+        else if sEq(a, "--per-file")
+            perFileMode = 1
+        else if sEq(a, "--no-run")
+            gQemuNoRun = 1
+        else if sEq(a, "--qemu-display")
+            if i + 1 < argc
+                var qd: int = peek(argv + (i + 1) * 8)
+                if sEq(qd, "none") == 1
+                    gQemuDisplay = 0
+                else
+                    gQemuDisplay = 1
+                end
+                i = i + 1
+            else
+                eprintln("Error: --qemu-display requires none or sdl")
+                return 1
+            end
         else if sEq(a, "-o")
             if i + 1 < argc
                 outputArg = peek(argv + (i + 1) * 8)
@@ -2448,6 +3848,34 @@ func main(argc: int, argv: int) -> int
         return 1
     end
 
+    # ---- binary mode: Windows PE -> рекомпиляция через rc_lift (IR -> ELF) ----
+    if peek8(src) == 77 && peek8(src + 1) == 90
+        var i: int = 0
+        while i < inputN
+            var f: int = inputs[i]
+            var lb: int = 0
+            var lbuf: int = 0
+            var lrc: int = 0
+            lbuf = zReadFile(f, &lb)
+            lrc = rcLiftRun(lbuf, lb)
+            if lrc != 0
+                return 1
+            end
+            cgLiftPending = 1
+            ssaMode = 1
+            var gOutF: int = 0
+            if perFileMode == 1
+                gOutF = mkSibling(f, ".elf")
+            end
+            sSet(&gOut, gOutF)
+            if mCodegen(&gOut, exeDir, isoPath, 0) != 0
+                return 1
+            end
+            i = i + 1
+        end
+        return 0
+    end
+
     # ---- splice include "file.z" ----
     var incDir: int = mDirOf(inputFile)
     zgReset()
@@ -2490,6 +3918,32 @@ func main(argc: int, argv: int) -> int
     end
     src = expanded
     srcLen = mSLen(src)
+
+    # ---- Level 1: маркер qemu() -> встраивание FAT32-системы ----
+    if zQemuMark(src, srcLen) == 1
+        if zQemuRename(src, srcLen) == 1
+            gQemuMode = 1
+            var nb: int = alloc(2097152)
+            var l1b: int = alloc(262144)
+            var l1n: int = zL1Add(l1b)
+            var qcur: int = 0
+            qcur = zQPutRange(nb + qcur, src, 0, gQMkStart)
+            var qblo: int = zQPutRange(nb + qcur, l1b, 0, l1n)
+            qcur = qcur + qblo
+            qcur = qcur + zQPutRange(nb + qcur, src, gQMkEnd, srcLen)
+            srcLen = qcur
+            src = nb
+            var tot: int = zCountLines(src, srcLen)
+            if tot > 100000
+                eprintln("Error: 3 уровень системы не сделан")
+                return 1
+            end
+            if tot > 50000
+                eprintln("Error: 2 уровень системы не сделан")
+                return 1
+            end
+        end
+    end
 
     # ---- front end ----
     var prc: int = parseRun(src, srcLen)
@@ -2730,6 +4184,13 @@ func main(argc: int, argv: int) -> int
             sSet(&gOut, mkExt(&gOut, ".wasm"))
         end
     end
+    if t == APP_PS5 && gProgObj == 0 && gProgKo == 0
+        if sEq(&gOut, "a.exe") || mSLen(&gOut) == 0
+            sSet(&gOut, "a.self")
+        else
+            sSet(&gOut, mkExt(&gOut, ".self"))
+        end
+    end
     if t == APP_LINUX
         if gProgObj == 1
             if sEq(&gOut, "a.exe") || mSLen(&gOut) == 0
@@ -2785,6 +4246,51 @@ func main(argc: int, argv: int) -> int
     # mCodegen печатает ошибки сам (как zffi_codegen через gErr)
     if mCodegen(&gOut, exeDir, isoPath, cgFlags) != 0
         return 1
+    end
+
+    # ---- Level 1: авто-запуск QEMU (через fork/execve + wait4 из zio.z) ----
+    if gQemuMode == 1 && isoMode == 1 && gQemuNoRun == 0
+        var diskPath: int = mkSibling(&gOut, ".disk")
+        if zExists(diskPath) == 0
+            # создаём образ диска 64M (sparse-файл)
+            var dfd: int = sys3(ZSYS_OPEN, diskPath, 577, 420)
+            if dfd >= 0
+                var nn: int = sys3(ZSYS_FTRUNCATE, dfd, 67108864, 0)
+                sys1(ZSYS_CLOSE, dfd)
+            end
+        end
+        var qargs: [16]int
+        qargs[0] = "/usr/bin/qemu-system-i386"
+        qargs[1] = "-cdrom"
+        qargs[2] = isoPath
+        qargs[3] = "-boot"
+        qargs[4] = "d"
+        qargs[5] = "-drive"
+        zMxBegin()
+        zMxBLit("file=")
+        zMxBLit(diskPath)
+        zMxBLit(",format=raw,if=ide,index=0")
+        qargs[6] = zMxBEnd()
+        # mkSibling returns &gTmp (one shared buffer): diskPath clobbered the
+        # isoPath computed before it, so rebuild the ISO path after the disk
+        # string has been consumed by the -drive argument above.
+        qargs[2] = mkSibling(&gOut, ".iso")
+        qargs[7] = "-m"
+        qargs[8] = "128"
+        qargs[9] = "-display"
+        if gQemuDisplay == 1
+            qargs[10] = "sdl"
+        else
+            qargs[10] = "none"
+        end
+        qargs[11] = 0
+        var qpid: int = zLaunch(&qargs)
+        var qrc: int = zWait(qpid)
+        if qrc != 0
+            sSet(&gMsg, "qemu exited with code ")
+            sAddInt(&gMsg, qrc)
+            eprintln(&gMsg)
+        end
     end
 
     return 0

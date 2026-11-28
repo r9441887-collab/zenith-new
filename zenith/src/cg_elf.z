@@ -21,6 +21,8 @@
 # header VAs, never any disp32.
 use cg_x8632
 use cg_mix
+use ssa_ir
+use ssa_x64
 
 # ---- ELF64 constants (codegen_elf.cpp:45..85) ----
 const CG_EI_NIDENT = 16
@@ -38,6 +40,9 @@ const CG_PT_INTERP = 3
 const CG_PF_X = 1
 const CG_PF_W = 2
 const CG_PF_R = 4
+
+# app ps5 (APP_PS5 в src/main.z): ELF64 + SCE SELF-контейнер, см. cgWrapSelf.
+const CG_APP_PS5 = 10
 
 const CG_DT_NULL = 0
 const CG_DT_NEEDED = 1
@@ -1396,10 +1401,25 @@ func cgEmitLinuxEntryPoint()
         emit32(0)
     end
 
-    # exit status is always 0 here; set rdi before either path, since
-    # cgEmitLinuxExitViaLibc() reads it.
-    emit8(0x31)
-    emit8(0xFF)
+    # main()'s return value becomes the process exit status (parity with
+    # codegen_arm64.cpp:3154): when the entry function returns a value, pass it
+    # through in rdi (read by cgEmitLinuxExitViaLibc() / the raw exit_group),
+    # else fall back to a clean 0. Previously this was a hardcoded `xor edi, edi`,
+    # so a `return 1` in main never reached the process exit status.
+    var entryRet: int = cgFuncRetType(entry)
+    var entryHasRet: int = 0
+    if entryRet != 0 && cgTk(entryRet) != TK_VOID
+        entryHasRet = 1
+    end
+    if entryHasRet
+        # mov edi, eax   (return value of entry -> exit status)
+        emit8(0x89)
+        emit8(0xC7)
+    else
+        # xor edi, edi
+        emit8(0x31)
+        emit8(0xFF)
+    end
     if cgEmitLinuxExitViaLibc() == 0
         emit8(0xB8)
         emit32(231)
@@ -4751,6 +4771,28 @@ func cgElfPatchDisp(at: int, target: int)
     poke8(cgCode + at + 3, (disp >> 24) & 0xFF)
 end
 
+# ---- PE data blobs (recompiler lifting, src/rc_lift.z): ptr/len-пары, зарегистрированные
+# лифтингом; SSIR_GSTR-фикс (cg_emit) хранит индекс blob'а, disp32 патчится по
+# rcGStrRva[idx] (RVA в writable .data). Смещение считается после buildLinuxImportData,
+# который cgDataLen обнуляет.
+var rcBlobN: int = 0
+var rcBlobs: [4096]int
+var rcBlobLen: [4096]int
+var rcGStrRva: [4096]int
+
+func rcBlobPush(blobPtr: int, blobLen: int) -> int
+    if rcBlobN < 4096
+        rcBlobs[rcBlobN] = blobPtr
+        rcBlobLen[rcBlobN] = blobLen
+        rcBlobN = rcBlobN + 1
+    end
+    return 0 - 1
+end
+
+func rcBlobReset()
+    rcBlobN = 0
+end
+
 # codegen_elf.cpp:631..1017
 func cgBuildELF()
     cgCheckFixupOverlaps()
@@ -5041,6 +5083,21 @@ func cgBuildELF()
         cgHeapAreaRVA = bssRVA
     end
 
+    # ---- PE data blobs: зарегистрированы лифтингом (rc_lift), дописываем в
+    # writable .data и запоминаем RVA для SSIR_GSTR-патчей.
+    var ggb: int = 0
+    while ggb < rcBlobN
+        var gbp: int = rcBlobs[ggb]
+        var gbl: int = rcBlobLen[ggb]
+        rcGStrRva[ggb] = cgDataRVA + cgDataLen
+        var gk: int = 0
+        while gk < gbl
+            cgDataPush(peek8(gbp + gk))
+            gk = gk + 1
+        end
+        ggb = ggb + 1
+    end
+
     # ---- RIP-relative disp32 (:846..911) ----
     var sf: int = 0
     while sf < cgStrFixN
@@ -5059,6 +5116,12 @@ func cgBuildELF()
     while gf < cgGlobalFixN
         cgElfPatchDisp(cgGlobalFixPos[gf], cgGlobalFixRva[gf])
         gf = gf + 1
+    end
+    # ---- SSIR_GSTR: patch lea-disp32 на адреса зарегистрированных blob'ов ----
+    var ggf: int = 0
+    while ggf < cgGStrFixN
+        cgElfPatchDisp(cgGStrFixPos[ggf], rcGStrRva[cgGStrFixBlob[ggf]])
+        ggf = ggf + 1
     end
     # jsFixups — только если detectJsUsage() выставил jsUsed; в слой 1 билтины
     # js_* не портированы, поэтому список всегда пуст.
@@ -6505,6 +6568,12 @@ end
 
 # ===================== свежий Codegen =====================
 #
+# Режим самхост-SSA-бэкенда (src/ssa_x64.z): 0 = классический путь
+# (cgEmitFunction по ZAST); 1 = backend, который получает готовый SSA IR
+# (через ssirBuild() из src/ssa_ir.z) и эмитит статический Linux ELF
+# напрямую (ssixEmit() внутри src/ssa_x64.z).
+var cgSsaMode: int = 0
+
 # В C++ каждый прогон — новый объект Codegen, и все его std::vector/map
 # начинаются пустыми, а скалярные члены — со значениями из codegen.h. Ниже —
 # эти же начальные значения: без них второй вызов cgGenerateWide() в одном
@@ -6520,6 +6589,7 @@ func cgFreshState()
     cgErrClear()
     cgFixN = 0
     cgStrFixN = 0
+    cgGStrFixN = 0
     cgKoStrFixN = 0
     cgCallFixN = 0
     cgFuncRefN = 0
@@ -6528,6 +6598,7 @@ func cgFreshState()
     cgElfImpN = 0
     cgImpCallN = 0
     cgNetFixN = 0
+    cgGStrFixN = 0
     cgJsFixN = 0
     cgGotN = 0
     cgStrPoolN = 0
@@ -6655,7 +6726,9 @@ func cgGenerateWide()
     # codegen.cpp:8575: isLinux/sysvAbi следуют только из appType
     cgIsLinux = 0
     cgSysvAbi = 0
-    if cgH(H_APPTYPE) == 8
+    # app ps5 идёт по ELF64-ветке (как linux): контейнер SCE SELF
+    # собирается поверх уже готового ELF в cgWrapSelf().
+    if cgH(H_APPTYPE) == 8 || cgH(H_APPTYPE) == CG_APP_PS5
         cgIsLinux = 1
         cgSysvAbi = 1
     end
@@ -6726,10 +6799,20 @@ func cgGenerateWide()
     var fi: int = 0
     while fi < fl
         var fid: int = cgSide(fs + fi)
-        if cgTag(fid) == N_FUNC && cgF(fid, 11) == 0
+        if cgTag(fid) == N_FUNC && cgF(fid, 11) == 0 && cgSsaMode == 0
             cgEmitFunction(fid)
         end
         fi = fi + 1
+    end
+
+    # ---- самхост-SSA-бэкенд (--ir / --ir-ssa): SSA IR -> статический ELF ----
+    # ssixEmit() сам проходит все функции IR, эмитит _start и собирает ELF;
+    # классические ветки (lib/KO/entry) здесь не нужны.
+    if cgSsaMode == 1
+        if ssixEmit() != 0
+            return 1
+        end
+        return
     end
 
     # codegen.cpp:8672..8709 — три mutually exclusive ветки
@@ -6854,4 +6937,523 @@ func cgGenerateWide()
     else
         cgBuildELF()
     end
+end
+
+# ============================================================================
+# app ps5: SCE SELF-контейнер поверх готового ELF64 (cgImg -> cgImg).
+#
+# Раскладка взята дословно из OpenOrbis make_fself.py (scripts/make_fself.py,
+# он кладёт на диск настоящие fself) и сверена со структурой self_head_t из
+# ps5-payload-dev/ftpsrv/self.h — обе дают ровно один и тот же заголовок:
+#
+#   +0x00 <4s4B>  magic(4) version mode endian attribs
+#   +0x08 <I>     key_type
+#   +0x0C <H>     header_size
+#   +0x0E <H>     meta_size
+#   +0x10 <Q>     file_size
+#   +0x18 <H>     num_entries
+#   +0x1A <H>     flags
+#   +0x1C <4x>    pad -> 0x20
+#   +0x20         entries: num_entries * <4Q> (props, offset, filesz, memsz)
+#   далее         заголовки ELF (ehdr + phdrs, без секций), выравн. по 16
+#   далее         ex_info <4Q32s> + npdrm-блок <H14x19s13s> = 112 байт,
+#                 конец ровно на header_size
+#   +header_size  num_entries * <80x> метаблоков + футер <48xI28x>
+#                 + подпись 0x100 нулей = meta_size
+#   далее         данные сегментов (каждый следующий — с выравниванием 16)
+#
+# Магия PS5 — 0xEEF51454 (байты 54 14 F5 EE); у PS4-контейнера та же
+# раскладка, но магия 0x1D3D154F. Подпись здесь всегда нулевая: файл
+# структурно полный, но неподписанный — расписывать его будет внешний
+# инструмент, он же пересчитает digest.
+# ============================================================================
+
+# app ps5 (см. APP_PS5 в src/main.z) идёт по ELF64-ветке cgGenerateWide.
+
+# PT_SCE_* сегменты, которые make_fself.py включает в таблицу записей SELF.
+const CG_PT_SCE_DYNLIBDATA = 0x61000000
+const CG_PT_SCE_RELRO = 0x61000010
+const CG_PT_SCE_COMMENT = 0x6FFFFF00
+
+# BLOCK_SIZE make_fself.py: размер блока, зашитый в биты props data-записи.
+const CG_SELF_BLOCK = 0x4000
+# Потолок сегментов ELF, которые умеет обёртка (таблицы ниже статические).
+const CG_SELF_MAXSEG = 64
+
+var cgSelfNSeg: int = 0
+var cgSelfPhIdx: [64]int
+var cgSelfPhOff: [64]int
+var cgSelfPhSz: [64]int
+var cgSelfMetaOff: [64]int
+var cgSelfMetaSz: [64]int
+var cgSelfDataOff: [64]int
+
+# писатель в произвольный буфер: cgSelfBuf — база, cgSelfPos — смещение
+var cgSelfBuf: int = 0
+var cgSelfPos: int = 0
+
+func cgSelfSeek(p: int)
+    cgSelfPos = p
+end
+
+func cgSelfU8(v: int)
+    poke8(cgSelfBuf + cgSelfPos, v & 0xFF)
+    cgSelfPos = cgSelfPos + 1
+end
+
+func cgSelfU16(v: int)
+    poke8(cgSelfBuf + cgSelfPos, v & 0xFF)
+    poke8(cgSelfBuf + cgSelfPos + 1, (v >> 8) & 0xFF)
+    cgSelfPos = cgSelfPos + 2
+end
+
+func cgSelfU32(v: int)
+    poke8(cgSelfBuf + cgSelfPos, v & 0xFF)
+    poke8(cgSelfBuf + cgSelfPos + 1, (v >> 8) & 0xFF)
+    poke8(cgSelfBuf + cgSelfPos + 2, (v >> 16) & 0xFF)
+    poke8(cgSelfBuf + cgSelfPos + 3, (v >> 24) & 0xFF)
+    cgSelfPos = cgSelfPos + 4
+end
+
+func cgSelfU64(v: int)
+    poke(cgSelfBuf + cgSelfPos, v)
+    cgSelfPos = cgSelfPos + 8
+end
+
+# Копия n байт между двумя разными буферами (пересечений нет): словами, где
+# можно, иначе побайтово — как cgCopyBytes, но на произвольные базы.
+func cgSelfCopy(dst: int, src: int, n: int)
+    var i: int = 0
+    while i + 8 <= n
+        poke(dst + i, peek(src + i))
+        i = i + 8
+    end
+    while i < n
+        poke8(dst + i, peek8(src + i))
+        i = i + 1
+    end
+end
+
+func cgSelfZero(b: int, n: int)
+    var i: int = 0
+    while i + 8 <= n
+        poke(b + i, 0)
+        i = i + 8
+    end
+    while i < n
+        poke8(b + i, 0)
+        i = i + 1
+    end
+end
+
+# ===================== SHA-256 (FIPS 180-4) =====================
+#
+# Нужен ровно для одного поля: ex_info.digest, куда make_fself.py кладёт
+# sha256 от всего ELF. Обычная реализация по блокам 64 байта; все
+# промежуточные значения удерживаются в 32 битах маской после арифметики,
+# повороты — cgRor32.
+var cgShaK: [64]int
+var cgShaKInit: int = 0
+var cgShaH: [8]int
+var cgShaW: [64]int
+
+func cgRor32(x: int, n: int) -> int
+    var v: int = x & 0xFFFFFFFF
+    if n == 0
+        return v
+    end
+    return ((v >> n) | (v << (32 - n))) & 0xFFFFFFFF
+end
+
+func cgSha256K()
+    if cgShaKInit != 0
+        return
+    end
+    cgShaK[0] = 0x428A2F98
+    cgShaK[1] = 0x71374491
+    cgShaK[2] = 0xB5C0FBCF
+    cgShaK[3] = 0xE9B5DBA5
+    cgShaK[4] = 0x3956C25B
+    cgShaK[5] = 0x59F111F1
+    cgShaK[6] = 0x923F82A4
+    cgShaK[7] = 0xAB1C5ED5
+    cgShaK[8] = 0xD807AA98
+    cgShaK[9] = 0x12835B01
+    cgShaK[10] = 0x243185BE
+    cgShaK[11] = 0x550C7DC3
+    cgShaK[12] = 0x72BE5D74
+    cgShaK[13] = 0x80DEB1FE
+    cgShaK[14] = 0x9BDC06A7
+    cgShaK[15] = 0xC19BF174
+    cgShaK[16] = 0xE49B69C1
+    cgShaK[17] = 0xEFBE4786
+    cgShaK[18] = 0x0FC19DC6
+    cgShaK[19] = 0x240CA1CC
+    cgShaK[20] = 0x2DE92C6F
+    cgShaK[21] = 0x4A7484AA
+    cgShaK[22] = 0x5CB0A9DC
+    cgShaK[23] = 0x76F988DA
+    cgShaK[24] = 0x983E5152
+    cgShaK[25] = 0xA831C66D
+    cgShaK[26] = 0xB00327C8
+    cgShaK[27] = 0xBF597FC7
+    cgShaK[28] = 0xC6E00BF3
+    cgShaK[29] = 0xD5A79147
+    cgShaK[30] = 0x06CA6351
+    cgShaK[31] = 0x14292967
+    cgShaK[32] = 0x27B70A85
+    cgShaK[33] = 0x2E1B2138
+    cgShaK[34] = 0x4D2C6DFC
+    cgShaK[35] = 0x53380D13
+    cgShaK[36] = 0x650A7354
+    cgShaK[37] = 0x766A0ABB
+    cgShaK[38] = 0x81C2C92E
+    cgShaK[39] = 0x92722C85
+    cgShaK[40] = 0xA2BFE8A1
+    cgShaK[41] = 0xA81A664B
+    cgShaK[42] = 0xC24B8B70
+    cgShaK[43] = 0xC76C51A3
+    cgShaK[44] = 0xD192E819
+    cgShaK[45] = 0xD6990624
+    cgShaK[46] = 0xF40E3585
+    cgShaK[47] = 0x106AA070
+    cgShaK[48] = 0x19A4C116
+    cgShaK[49] = 0x1E376C08
+    cgShaK[50] = 0x2748774C
+    cgShaK[51] = 0x34B0BCB5
+    cgShaK[52] = 0x391C0CB3
+    cgShaK[53] = 0x4ED8AA4A
+    cgShaK[54] = 0x5B9CCA4F
+    cgShaK[55] = 0x682E6FF3
+    cgShaK[56] = 0x748F82EE
+    cgShaK[57] = 0x78A5636F
+    cgShaK[58] = 0x84C87814
+    cgShaK[59] = 0x8CC70208
+    cgShaK[60] = 0x90BEFFFA
+    cgShaK[61] = 0xA4506CEB
+    cgShaK[62] = 0xBEF9A3F7
+    cgShaK[63] = 0xC67178F2
+    cgShaKInit = 1
+end
+
+# один 64-байтовый блок -> расширение W и сжатие состояния cgShaH
+func cgShaBlock(p: int)
+    var i: int = 0
+    while i < 16
+        var o: int = p + i * 4
+        cgShaW[i] = ((peek8(o) << 24) | (peek8(o + 1) << 16) | (peek8(o + 2) << 8) | peek8(o + 3)) & 0xFFFFFFFF
+        i = i + 1
+    end
+    while i < 64
+        var w15: int = cgShaW[i - 15]
+        var w2: int = cgShaW[i - 2]
+        var s0: int = (cgRor32(w15, 7) ^ cgRor32(w15, 18) ^ (w15 >> 3)) & 0xFFFFFFFF
+        var s1: int = (cgRor32(w2, 17) ^ cgRor32(w2, 19) ^ (w2 >> 10)) & 0xFFFFFFFF
+        cgShaW[i] = (cgShaW[i - 16] + s0 + cgShaW[i - 7] + s1) & 0xFFFFFFFF
+        i = i + 1
+    end
+    var a: int = cgShaH[0]
+    var b: int = cgShaH[1]
+    var c: int = cgShaH[2]
+    var d: int = cgShaH[3]
+    var e: int = cgShaH[4]
+    var f: int = cgShaH[5]
+    var g: int = cgShaH[6]
+    var h: int = cgShaH[7]
+    i = 0
+    while i < 64
+        var S1: int = cgRor32(e, 6) ^ cgRor32(e, 11) ^ cgRor32(e, 25)
+        var ch: int = ((e & f) ^ ((~e) & g)) & 0xFFFFFFFF
+        var t1: int = (h + S1 + ch + cgShaK[i] + cgShaW[i]) & 0xFFFFFFFF
+        var S0: int = cgRor32(a, 2) ^ cgRor32(a, 13) ^ cgRor32(a, 22)
+        var maj: int = ((a & b) ^ (a & c) ^ (b & c)) & 0xFFFFFFFF
+        var t2: int = (S0 + maj) & 0xFFFFFFFF
+        h = g
+        g = f
+        f = e
+        e = (d + t1) & 0xFFFFFFFF
+        d = c
+        c = b
+        b = a
+        a = (t1 + t2) & 0xFFFFFFFF
+        i = i + 1
+    end
+    cgShaH[0] = (cgShaH[0] + a) & 0xFFFFFFFF
+    cgShaH[1] = (cgShaH[1] + b) & 0xFFFFFFFF
+    cgShaH[2] = (cgShaH[2] + c) & 0xFFFFFFFF
+    cgShaH[3] = (cgShaH[3] + d) & 0xFFFFFFFF
+    cgShaH[4] = (cgShaH[4] + e) & 0xFFFFFFFF
+    cgShaH[5] = (cgShaH[5] + f) & 0xFFFFFFFF
+    cgShaH[6] = (cgShaH[6] + g) & 0xFFFFFFFF
+    cgShaH[7] = (cgShaH[7] + h) & 0xFFFFFFFF
+end
+
+# sha256(src[0..len)) -> cgShaH (по 4 байта big-endian на слово)
+func cgSha256(src: int, len: int)
+    cgSha256K()
+    cgShaH[0] = 0x6A09E667
+    cgShaH[1] = 0xBB67AE85
+    cgShaH[2] = 0x3C6EF372
+    cgShaH[3] = 0xA54FF53A
+    cgShaH[4] = 0x510E527F
+    cgShaH[5] = 0x9B05688C
+    cgShaH[6] = 0x1F83D9AB
+    cgShaH[7] = 0x5BE0CD19
+    var off: int = 0
+    while off + 64 <= len
+        cgShaBlock(src + off)
+        off = off + 64
+    end
+    var rem: int = len - off
+    var tb: int = realloc(0, 128)
+    if tb == 0
+        cgErrSet("out of memory while hashing the ELF")
+        return
+    end
+    var j: int = 0
+    while j < rem
+        poke8(tb + j, peek8(src + off + j))
+        j = j + 1
+    end
+    poke8(tb + rem, 0x80)
+    j = rem + 1
+    while j < 128
+        poke8(tb + j, 0)
+        j = j + 1
+    end
+    # длина сообщения в битах, big-endian: в хвосте первого блока, а если
+    # остаток занял 56-й байт и дальше — в хвосте второго (стандартный pad)
+    var bits: int = len * 8
+    var lo: int = 56
+    if rem > 55
+        lo = 120
+    end
+    poke8(tb + lo, (bits >> 56) & 0xFF)
+    poke8(tb + lo + 1, (bits >> 48) & 0xFF)
+    poke8(tb + lo + 2, (bits >> 40) & 0xFF)
+    poke8(tb + lo + 3, (bits >> 32) & 0xFF)
+    poke8(tb + lo + 4, (bits >> 24) & 0xFF)
+    poke8(tb + lo + 5, (bits >> 16) & 0xFF)
+    poke8(tb + lo + 6, (bits >> 8) & 0xFF)
+    poke8(tb + lo + 7, bits & 0xFF)
+    cgShaBlock(tb)
+    if rem > 55
+        cgShaBlock(tb + 64)
+    end
+    cgMunmap(tb - 16, peek(tb - 16))
+end
+
+# Сегмент ELF попадает в таблицу записей SELF (make_fself.py: PT_LOAD,
+# PT_SCE_RELRO, PT_SCE_DYNLIBDATA, PT_SCE_COMMENT).
+func cgSelfSelPh(t: int) -> int
+    if t == CG_PT_LOAD
+        return 1
+    end
+    if t == CG_PT_SCE_RELRO
+        return 1
+    end
+    if t == CG_PT_SCE_DYNLIBDATA
+        return 1
+    end
+    if t == CG_PT_SCE_COMMENT
+        return 1
+    end
+    return 0
+end
+
+# Оборачивает готовый ELF64 в cgImg в неподписанный SCE SELF на месте.
+# Ошибки копятся в cgErr (main.z печатает их как "Codegen error: ...").
+func cgWrapSelf()
+    var elf: int = cgImg
+    var elfLen: int = cgImgLen
+    if elfLen < 64
+        cgErrSet("ps5 SELF: ELF image is too small")
+        return
+    end
+    if peek8(elf) != 0x7F || peek8(elf + 1) != 0x45 || peek8(elf + 2) != 0x4C || peek8(elf + 3) != 0x46
+        cgErrSet("ps5 SELF: image is not an ELF")
+        return
+    end
+    if peek8(elf + 4) != 2 || peek8(elf + 5) != 1
+        cgErrSet("ps5 SELF: only ELF64 little-endian is supported")
+        return
+    end
+
+    var ehsize: int = peek16(elf + 52)
+    var phoff: int = peek(elf + 32)
+    var phentsize: int = peek16(elf + 54)
+    var phnum: int = peek16(elf + 56)
+    if phentsize != 56
+        cgErrSet("ps5 SELF: bad ELF program header size")
+        return
+    end
+    # область заголовков ELF, которую make_fself.py вкладывает в контейнер
+    var elfHdr: int = ehsize
+    if phoff + phentsize * phnum > elfHdr
+        elfHdr = phoff + phentsize * phnum
+    end
+    if elfHdr <= 0 || elfHdr > elfLen
+        cgErrSet("ps5 SELF: ELF header table lies outside the image")
+        return
+    end
+
+    # ---- сегменты ELF -> будущие пары записей (meta + data) ----
+    cgSelfNSeg = 0
+    var i: int = 0
+    while i < phnum
+        var ph: int = elf + phoff + i * phentsize
+        if cgSelfSelPh(peek32(ph)) == 1
+            if cgSelfNSeg >= CG_SELF_MAXSEG
+                cgErrSet("ps5 SELF: too many loadable segments")
+                return
+            end
+            cgSelfPhIdx[cgSelfNSeg] = i
+            cgSelfPhOff[cgSelfNSeg] = peek(ph + 8)
+            cgSelfPhSz[cgSelfNSeg] = peek(ph + 32)
+            cgSelfNSeg = cgSelfNSeg + 1
+        end
+        i = i + 1
+    end
+    if cgSelfNSeg == 0
+        cgErrSet("ps5 SELF: no loadable segments in the ELF")
+        return
+    end
+    i = 0
+    while i < cgSelfNSeg
+        if cgSelfPhOff[i] < 0 || cgSelfPhSz[i] < 0 || cgSelfPhOff[i] + cgSelfPhSz[i] > elfLen
+            cgErrSet("ps5 SELF: segment lies outside the ELF image")
+            return
+        end
+        i = i + 1
+    end
+
+    var nent: int = cgSelfNSeg * 2
+    # header_size = align16(0x20 + entries + заголовки ELF) + ex_info + npdrm
+    var headerSize: int = cgAlignUp(0x20 + nent * 32 + elfHdr, 16) + 0x40 + 0x30
+    # meta_size = метаблоки + футер + подпись
+    var metaSize: int = nent * 80 + 80 + 256
+    if headerSize > 0xFFFF
+        cgErrSet("ps5 SELF: container header too large")
+        return
+    end
+    if metaSize > 0xFFFF
+        cgErrSet("ps5 SELF: meta area too large")
+        return
+    end
+
+    # ---- раскладка данных сегментов: сначала все мета-данные, потом payload ----
+    var off: int = headerSize + metaSize
+    i = 0
+    while i < cgSelfNSeg
+        var nblocks: int = cgAlignUp(cgSelfPhSz[i], CG_SELF_BLOCK) / CG_SELF_BLOCK
+        var msz: int = nblocks * 32
+        cgSelfMetaOff[i] = off
+        cgSelfMetaSz[i] = msz
+        off = off + msz
+        off = cgAlignUp(off, 16)
+        cgSelfDataOff[i] = off
+        off = off + cgSelfPhSz[i]
+        off = cgAlignUp(off, 16)
+        i = i + 1
+    end
+    var fileSize: int = off
+
+    # ---- свежий нулевой буфер контейнера (mmap даёт нули, но заливаем сами) ----
+    var sb: int = realloc(0, fileSize)
+    if sb == 0
+        cgErrSet("out of memory while building the SELF container")
+        return
+    end
+    cgSelfZero(sb, fileSize)
+    cgSelfBuf = sb
+
+    # ---- common header <4s4B> ----
+    cgSelfSeek(0)
+    cgSelfU8(0x54)
+    cgSelfU8(0x14)
+    cgSelfU8(0xF5)
+    cgSelfU8(0xEE)
+    cgSelfU8(0x00)
+    cgSelfU8(0x01)
+    cgSelfU8(0x01)
+    cgSelfU8(0x12)
+    # ---- extended header <I2HQ2H4x> ----
+    cgSelfU32(0x101)
+    cgSelfU16(headerSize)
+    cgSelfU16(metaSize)
+    cgSelfU64(fileSize)
+    cgSelfU16(nent)
+    cgSelfU16(0x22)
+    cgSelfU32(0)
+
+    # ---- таблица записей <4Q> ----
+    cgSelfSeek(0x20)
+    i = 0
+    while i < cgSelfNSeg
+        # meta-запись: signed + has_digests, сегмент = номер пары + 1
+        cgSelfU64(0x4 | 0x10000 | ((i * 2 + 1) << 20))
+        cgSelfU64(cgSelfMetaOff[i])
+        cgSelfU64(cgSelfMetaSz[i])
+        cgSelfU64(cgSelfMetaSz[i])
+        # data-запись: signed + has_blocks(block_size=0x4000), сегмент = phdr
+        cgSelfU64(0x4 | 0x800 | 0x2000 | (cgSelfPhIdx[i] << 20))
+        cgSelfU64(cgSelfDataOff[i])
+        cgSelfU64(cgSelfPhSz[i])
+        cgSelfU64(cgSelfPhSz[i])
+        i = i + 1
+    end
+
+    # ---- заголовки ELF (ehdr + phdrs, без секций), выровненные по 16 ----
+    cgSelfCopy(sb + 0x20 + nent * 32, elf, elfHdr)
+
+    # ---- ex_info <4Q32s>: paid, ptype=PTYPE_FAKE, версии, digest ----
+    cgSelfSeek(headerSize - 0x70)
+    cgSelfU64(0x3100000000000002)
+    cgSelfU64(1)
+    cgSelfU64(0)
+    cgSelfU64(0)
+    cgSha256(elf, elfLen)
+    var hi: int = 0
+    while hi < 8
+        var hv: int = cgShaH[hi]
+        cgSelfU8((hv >> 24) & 0xFF)
+        cgSelfU8((hv >> 16) & 0xFF)
+        cgSelfU8((hv >> 8) & 0xFF)
+        cgSelfU8(hv & 0xFF)
+        hi = hi + 1
+    end
+
+    # ---- npdrm control block <H14x19s13s>: тип 3, content_id и pad — нули ----
+    cgSelfSeek(headerSize - 0x30)
+    cgSelfU16(3)
+    cgSelfPos = cgSelfPos + 14 + 19 + 13
+
+    # ---- метаблоки (<80x> каждый) уже нулевые; футер <48xI28x> ----
+    cgSelfSeek(headerSize + nent * 80 + 48)
+    cgSelfU32(0x10000)
+    # подпись 0x100 нулей уже нулевая (meta_size учитывает её)
+
+    # ---- данные сегментов ----
+    i = 0
+    while i < cgSelfNSeg
+        if cgSelfPhSz[i] > 0
+            cgSelfCopy(sb + cgSelfDataOff[i], elf + cgSelfPhOff[i], cgSelfPhSz[i])
+        end
+        i = i + 1
+    end
+
+    # ---- контейнер вытесняет ELF в cgImg ----
+    if fileSize > cgImgCap
+        var nb: int = realloc(cgImg, fileSize)
+        if nb == 0
+            cgMunmap(sb - 16, peek(sb - 16))
+            cgErrSet("out of memory while growing the ELF image buffer")
+            return
+        end
+        cgImg = nb
+        cgImgCap = fileSize
+    end
+    cgSelfCopy(cgImg, sb, fileSize)
+    cgImgLen = fileSize
+    cgMunmap(sb - 16, peek(sb - 16))
 end

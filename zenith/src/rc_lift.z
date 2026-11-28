@@ -1,0 +1,107 @@
+# src/rc_lift.z — PE -> SSA IR lifting (v1): entry-функция -> IR-функция.
+
+func rcLiftRun(buf: int, len: int) -> int
+    if rcPeParse(buf, len) != 0
+        return 1
+    end
+    var src: int = "app linux\n\nfunc main(a: int, b: int, c: int, d: int) -> int\n    return 0\nend\n"
+    var srclen: int = strLen(src)
+    var prc: int = parseRun(src, srclen)
+    if prc != 0
+        return 2
+    end
+    var prog: int = parseOutPtr()
+    gProgLen = parseOutLen()
+    cgBind(prog, gProgLen)
+    ssirReset()
+    ssirCollectFuncs()
+    if ssirFnN < 1
+        return 3
+    end
+    if ssirLowerFunc(0) != 0
+        return 4
+    end
+    var b0: int = ssirFnB0[0]
+    var entryB: int = ssirFnEntry[0]
+    var v0: int = 0
+    var v1: int = 0
+    var v2: int = 0
+    var v3: int = 0
+    var ip: int = ssirBHead[entryB]
+    while ip != 0
+        if ssirOp[ip] == SSIR_PARAM
+            var pk: int = ssirId[ip]
+            var pv: int = ssirDst[ip]
+            if pk == 0
+                v0 = pv
+            else
+            if pk == 1
+                v1 = pv
+            else
+            if pk == 2
+                v2 = pv
+            else
+            if pk == 3
+                v3 = pv
+            end
+            end
+            end
+            end
+        end
+        ip = ssirBNext[ip]
+    end
+    ssirBHead[entryB] = 0
+    ssirBTerm[entryB] = 0
+    rcX86Val[1] = v3
+    rcX86Val[2] = v2
+    rcX86Val[8] = v1
+    rcX86Val[9] = v0
+    var coff: int = 0
+    var nsec: int = rcPeSecN
+    var secIdx: int = 0
+    var found: int = 0
+    while secIdx < nsec
+        if rcPeSecRva[secIdx] <= rcPeEntryRva
+            if rcPeEntryRva < rcPeSecRva[secIdx] + rcPeSecSize[secIdx]
+                found = 1
+                coff = rcPeSecOff[secIdx] + (rcPeEntryRva - rcPeSecRva[secIdx])
+            end
+        end
+        secIdx = secIdx + 1
+    end
+    if found != 1
+        rcPeErr = 5
+        return 5
+    end
+    var codeEnd: int = coff
+    var si: int = 0
+    while si < nsec
+        if rcPeSecRva[si] <= rcPeEntryRva
+            if rcPeEntryRva < rcPeSecRva[si] + rcPeSecSize[si]
+                codeEnd = rcPeSecOff[si] + rcPeSecSize[si]
+            end
+        end
+        si = si + 1
+    end
+    if rcX86Run(coff, codeEnd, SSIR_T_INT, entryB) != 0
+        return 6
+    end
+    if rcX86RetEmitted == 0
+        rcX86RetVal = 0
+        rcX86Ret()
+    end
+    ssirFnEmit[0] = 1
+    ssirFnBN[0] = ssirBN - b0 + 1
+    ssirCurFn = 0 - 1
+    ssirCurBlk = 0
+    var rc: int = ssirSsaFunc(0)
+    if rc != 0
+        return 7
+    end
+    var di: int = 0
+    while di < rcPeDataN
+        rcBlobPush(rcPeDataPtr[di], rcPeDataLen[di])
+        di = di + 1
+    end
+    return 0
+end

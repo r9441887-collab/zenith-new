@@ -98,11 +98,17 @@ const TNewline: int = 81
 const TEof: int = 82
 const TError: int = 83
 
-# Порог подобран под сборку одним объектом: в parseobj сплайсятся лексер +
-# ast + парсер (~6-7k строк), это десятки тысяч токенов. 8192 не хватало.
-# 05.10: 131072 переполнен на сплайсе `_cgtest.z` (selfhost/parser + lower +
-# ast + lexer + весь cg_* ≈ 130k токенов) — поднято до 524288 (~37 МБ BSS).
-const TOK_CAP: int = 524288
+# Токены растут ДИНАМИЧЕСКИ (куча), а не в статическом массиве. Сплайс
+# «use» одной программы — selfhost/parser + lower + opt + ast + lexer + весь
+# src/*.z (main.z со всеми cg_* и rc_*) — уже перевалил за прежний статический
+# предел 524288 токенов (~37 МБ BSS), и лексер падал с "too many tokens".
+# Рост через alloc/free с копированием: лексер компилирует C++-ядро
+# bootstrap-стадии, у которого builtin'ов arrPush/arrLen ещё нет (они —
+# звезда zenith-z), а ptr<T>, alloc и free там есть. Копия по полям, так что
+# раскладка Tok от шага аллокации не зависит; выделяем с запасом (размер
+# структуры <= TOK_ESZ полей).
+const TOK_ESZ: int = 72
+const TOK_CAP_INIT: int = 65536
 # Весь spliced-исходник одной программы лексируется одним lexInit(), так что
 # буфер держит ВСЕ строковые литералы программы разом. 4 МиБ вместо 256 КиБ:
 # src/cg_httpdl_blob.z вшивает байты HTTP-download-движка (≈478 КиБ) восемью
@@ -111,7 +117,8 @@ const STR_CAP: int = 4194304
 const MSG_CAP: int = 4096
 const ERR_CAP: int = 262144
 
-var gToks: [524288]Tok
+var gToks: ptr<Tok> = 0
+var gTokCap: int = 0
 var gSrc: int = 0
 var gLen: int = 0
 var gStart: int = 0
@@ -244,10 +251,47 @@ func lxMatch(c: int) -> int
     return 0
 end
 
+# Гарантировать место минимум под `need` токенов (рост удвоением):
+# 1 = есть место, 0 = OOM (вызывающий ставит gTokOverflow).
+func lxTokGrow(need: int) -> int
+    if need <= gTokCap
+        return 1
+    end
+    var nc: int = TOK_CAP_INIT
+    while nc < need
+        nc = nc * 2
+    end
+    var p: ptr<Tok> = alloc(nc * TOK_ESZ)
+    if p == 0
+        return 0
+    end
+    var i: int = 0
+    while i < gTokCount
+        p[i].kind = gToks[i].kind
+        p[i].line = gToks[i].line
+        p[i].col = gToks[i].col
+        p[i].intVal = gToks[i].intVal
+        p[i].floatVal = gToks[i].floatVal
+        p[i].start = gToks[i].start
+        p[i].len = gToks[i].len
+        p[i].strVal = gToks[i].strVal
+        p[i].slen = gToks[i].slen
+        i = i + 1
+    end
+    if gTokCap > 0
+        free(gToks)
+    end
+    gToks = p
+    gTokCap = nc
+    return 1
+end
+
 func lxMake(kind: int) -> int
-    if gTokCount >= TOK_CAP
-        gTokOverflow = 1
-        return -1
+    if gTokCount >= gTokCap
+        if lxTokGrow(gTokCount + 1) == 0
+            gTokOverflow = 1
+            return -1
+        end
     end
     var i: int = gTokCount
     gToks[i].kind = kind
@@ -1005,9 +1049,11 @@ func lexNext() -> int
     if r >= 0
         return r
     end
-    if gTokCount >= TOK_CAP
-        gTokOverflow = 1
-        return -1
+    if gTokCount >= gTokCap
+        if lxTokGrow(gTokCount + 1) == 0
+            gTokOverflow = 1
+            return -1
+        end
     end
     var i: int = gTokCount
     gToks[i].kind = TError
