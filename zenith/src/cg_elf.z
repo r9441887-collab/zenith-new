@@ -1268,9 +1268,55 @@ func cgEmitStartupRelocator()
     end
 end
 
+# ---- PS5 (FreeBSD): номера системных вызовов BSD, а не Linux ----
+# Генерация PS5-образа (SCE SELF-контейнер над ELF64) работает на ядре,
+# близком к FreeBSD: номера сисколов берём из BSD-таблицы (sys/sys/syscall.h,
+# amd64), а не из Linux x86-64. Linux: exit_group=231, write=1, mmap=9,
+# openat=257, fstat=5, getuid=102, getgid=104, geteuid=107, getegid=108.
+# FreeBSD: exit=1, write=4, mmap=477, openat=499, fstat=551, getuid=24,
+# getgid=47, geteuid=25, getegid=43.
+func cgSysBsdNr(nr: int) -> int
+    if nr == 231
+        return 1
+    end
+    if nr == 1
+        return 4
+    end
+    if nr == 257
+        return 499
+    end
+    if nr == 9
+        return 477
+    end
+    if nr == 5
+        return 551
+    end
+    if nr == 102
+        return 24
+    end
+    if nr == 104
+        return 47
+    end
+    if nr == 107
+        return 25
+    end
+    if nr == 108
+        return 43
+    end
+    return nr
+end
+
+func cgSysNr(nr: int) -> int
+    var n: int = nr
+    if cgH(H_APPTYPE) == CG_APP_PS5
+        n = cgSysBsdNr(nr)
+    end
+    return n
+end
+
 func cgEmitLinuxExitSyscall()
     emit8(0xB8)
-    emit32(231)
+    emit32(cgSysNr(231))
     emit8(0x31)
     emit8(0xFF)
     emit8(0x0F)
@@ -1422,7 +1468,7 @@ func cgEmitLinuxEntryPoint()
     end
     if cgEmitLinuxExitViaLibc() == 0
         emit8(0xB8)
-        emit32(231)
+        emit32(cgSysNr(231))
         emit8(0x0F)
         emit8(0x05)
     end
@@ -1473,7 +1519,7 @@ end
 # syscall: mov eax, nr; syscall (rax/rdi/rsi/rdx/r10/r8/r9 — аргументы Linux x86-64)
 func cgVkSys(nr: int)
     emit8(0xB8)
-    emit32(nr)
+    emit32(cgSysNr(nr))
     emit8(0x0F)
     emit8(0x05)
 end
@@ -1704,7 +1750,7 @@ func cgEmitVkLoader()
     emit8(0x31)
     emit8(0xC9)
     emit8(0xB8)
-    emit32(9)
+    emit32(cgSysNr(9))
     emit8(0x0F)
     emit8(0x05)
     cgVkEtestRR(0)
@@ -1716,7 +1762,7 @@ func cgEmitVkLoader()
     emit8(0xBF)
     emit32(0x1002)
     emit8(0xB8)
-    emit32(158)
+    emit32(cgSysNr(158))
     emit8(0x0F)
     emit8(0x05)
     cgVkEtestRR(0)
@@ -1737,7 +1783,7 @@ func cgEmitVkLoader()
     emit8(0x31)
     emit8(0xC9)
     emit8(0xB8)
-    emit32(9)
+    emit32(cgSysNr(9))
     emit8(0x0F)
     emit8(0x05)
     cgVkEtestRR(0)
@@ -2056,7 +2102,7 @@ func cgEmitVkLoader()
     emit8(0x31)
     emit8(0xC9) # xor r9d, r9d
     emit8(0xB8)
-    emit8(0x09)
+    emit8(cgSysNr(9))
     emit8(0x00)
     emit8(0x00)
     emit8(0x00) # mmap
@@ -2141,7 +2187,7 @@ func cgEmitVkLoader()
     emit8(0x89)
     emit8(0xC9) # mov r9, rcx
     emit8(0xB8)
-    emit8(0x09)
+    emit8(cgSysNr(9))
     emit8(0x00)
     emit8(0x00)
     emit8(0x00) # mmap
@@ -2809,7 +2855,7 @@ emitLabel(phdyn)
     emit8(0x00)
     emit8(0x00)
     emit8(0xB8)
-    emit8(0xE7)
+    emit8(cgSysNr(231))
     emit8(0x00)
     emit8(0x00)
     emit8(0x00)
@@ -3593,7 +3639,7 @@ emitLabel(phdyn)
     emit8(0xC3)
     emitLabel(stubGetuid)
     emit8(0xB8)
-    emit8(0x66)
+    emit8(cgSysNr(102))
     emit8(0x00)
     emit8(0x00)
     emit8(0x00)
@@ -3602,7 +3648,7 @@ emitLabel(phdyn)
     emit8(0xC3)
     emitLabel(stubGetgid)
     emit8(0xB8)
-    emit8(0x68)
+    emit8(cgSysNr(104))
     emit8(0x00)
     emit8(0x00)
     emit8(0x00)
@@ -3611,7 +3657,7 @@ emitLabel(phdyn)
     emit8(0xC3)
     emitLabel(stubGeteuid)
     emit8(0xB8)
-    emit8(0x6B)
+    emit8(cgSysNr(107))
     emit8(0x00)
     emit8(0x00)
     emit8(0x00)
@@ -3620,7 +3666,7 @@ emitLabel(phdyn)
     emit8(0xC3)
     emitLabel(stubGetegid)
     emit8(0xB8)
-    emit8(0x6C)
+    emit8(cgSysNr(108))
     emit8(0x00)
     emit8(0x00)
     emit8(0x00)
@@ -4785,6 +4831,7 @@ func rcBlobPush(blobPtr: int, blobLen: int) -> int
         rcBlobs[rcBlobN] = blobPtr
         rcBlobLen[rcBlobN] = blobLen
         rcBlobN = rcBlobN + 1
+        return rcBlobN - 1
     end
     return 0 - 1
 end
@@ -4842,6 +4889,24 @@ func cgBuildELF()
             cgGotN = cgGotN + 1
         end
         mdcI = mdcI + 1
+    end
+
+    # ---- PE data blobs: зарегистрированы лифтингом (rc_lift), дописываем в
+    # writable .data и запоминаем RVA для SSIR_GSTR-патчей. ВАЖНО: делать
+    # это ДО захвата dataSize — иначе p_filesz PT_LOAD2 и cgImgAppend(cgData,
+    # dataSize) не увидят байты blob'ов: строка не попадёт в файл, а рантайм
+    # замапит сегмент нулями (анонимный mapping при p_filesz=0).
+    var ggb: int = 0
+    while ggb < rcBlobN
+        var gbp: int = rcBlobs[ggb]
+        var gbl: int = rcBlobLen[ggb]
+        rcGStrRva[ggb] = cgDataRVA + cgDataLen
+        var gk: int = 0
+        while gk < gbl
+            cgDataPush(peek8(gbp + gk))
+            gk = gk + 1
+        end
+        ggb = ggb + 1
     end
 
     # ---- .dynstr / .dynsym / .rela / .hash (:690..810) ----
@@ -5081,21 +5146,6 @@ func cgBuildELF()
             hf = hf + 1
         end
         cgHeapAreaRVA = bssRVA
-    end
-
-    # ---- PE data blobs: зарегистрированы лифтингом (rc_lift), дописываем в
-    # writable .data и запоминаем RVA для SSIR_GSTR-патчей.
-    var ggb: int = 0
-    while ggb < rcBlobN
-        var gbp: int = rcBlobs[ggb]
-        var gbl: int = rcBlobLen[ggb]
-        rcGStrRva[ggb] = cgDataRVA + cgDataLen
-        var gk: int = 0
-        while gk < gbl
-            cgDataPush(peek8(gbp + gk))
-            gk = gk + 1
-        end
-        ggb = ggb + 1
     end
 
     # ---- RIP-relative disp32 (:846..911) ----

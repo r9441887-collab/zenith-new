@@ -4,6 +4,7 @@ func rcLiftRun(buf: int, len: int) -> int
     if rcPeParse(buf, len) != 0
         return 1
     end
+    rcBlobReset()
     var src: int = "app linux\n\nfunc main(a: int, b: int, c: int, d: int) -> int\n    return 0\nend\n"
     var srclen: int = strLen(src)
     var prc: int = parseRun(src, srclen)
@@ -52,6 +53,11 @@ func rcLiftRun(buf: int, len: int) -> int
     end
     ssirBHead[entryB] = 0
     ssirBTerm[entryB] = 0
+    var vi: int = 0
+    while vi < 16
+        rcX86Val[vi] = 0
+        vi = vi + 1
+    end
     rcX86Val[1] = v3
     rcX86Val[2] = v2
     rcX86Val[8] = v1

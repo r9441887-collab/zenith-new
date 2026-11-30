@@ -1,3 +1,13 @@
+# src/rc_x86.z — x86-64 -> SSA IR decoder (v1).
+#
+# Линейный sweep по байтам entry-функции PE32+ (подмножество, достаточное
+# для прямолинейного hello-world без CRT): REX, mov imm/reg, lea [rsp+..]
+# и lea [rip+..] (строки), mov reg,[rip+IAT] (загрузка импорта), call rax
+# (диспетчеризация IAT -> Linux-билтины), ret. Внешние вызовы Windows API
+# маппятся: GetStdHandle -> fd, WriteFile -> print строки, ExitProcess ->
+# exit. Стек PE-программы не эмулируется: слоты [rsp+disp] — карты
+# rcX86Stk (только store/load/lea, без разыменований).
+
 var rcX86Err: int = 0
 var rcX86Off: int = 0
 var rcX86End: int = 0
@@ -5,39 +15,376 @@ var rcX86RetVal: int = 0
 var rcX86RetTC: int = 0
 var rcX86RetEmitted: int = 0
 var rcX86Cur: int = 0
-var rcX86Val: [16]int
-var rcX86LastA: int = 0
-var rcX86LastB: int = 0
-var rcX86HasCmp: int = 0
-var rcX86BlobSecRva: [4096]int
-var rcX86BlobN: int = 0
+var rcX86Val: [16]int        # SSA-значение регистра x86-64 (0 = нет)
+var rcX86Cst: [16]int        # известная константа регистра
+var rcX86HasCst: [16]int     # 1 = rcX86Cst валиден
+var rcX86Imp: [16]int        # ptr на имя IAT-импорта (0 = не импорт)
+var rcX86ExitSeen: int = 0
+var rcX86Stop: int = 0        # опкод, на котором остановились (DBG)
+# разбор modrm/адресного операнда текущей инструкции
+var rcX86Mod: int = 0
+var rcX86Reg: int = 0
+var rcX86Rm: int = 0
+var rcX86AType: int = 0       # 0 = reg, 1 = [rip+disp], 2 = [rsp+disp], 3 = прочее
+var rcX86ADisp: int = 0
+# карты стековых слотов PE-программы: disp -> SSA-значение
+var rcX86Stk: [512]int
+var rcX86StkHas: [512]int
 
-func rcX86ValSet(r: int, v: int)
-    if r >= 0 && r < 16
-        rcX86Val[r] = v
+func rcX86B() -> int
+    var v: int = 0
+    if rcX86Off < rcX86End
+        v = peek8(rcPeBuf + rcX86Off)
     end
+    rcX86Off = rcX86Off + 1
+    return v
 end
 
-func rcX86ValGet(r: int) -> int
-    if r >= 0 && r < 16
-        return rcX86Val[r]
+func rcX86Imm32() -> int
+    var v: int = 0
+    v = v + rcX86B()
+    v = v + rcX86B() * 256
+    v = v + rcX86B() * 65536
+    v = v + rcX86B() * 16777216
+    return v
+end
+
+func rcX86Disp8() -> int
+    var v: int = rcX86B()
+    if v >= 0x80
+        v = v - 256
     end
-    return 0 - 1
+    return v
+end
+
+func rcX86Disp32() -> int
+    var v: int = rcX86Imm32()
+    if v >= 0x80000000
+        v = v - 0x100000000
+    end
+    return v
+end
+
+func rcX86ReadModrm()
+    var m: int = rcX86B()
+    rcX86Mod = (m >> 6) & 3
+    rcX86Reg = (m >> 3) & 7
+    rcX86Rm = m & 7
+end
+
+# Разбор адресного операнда после modrm (SIB + disp). Заполняет
+# rcX86AType/rcX86ADisp; для reg-формы (mod=3) ничего не читает.
+func rcX86Addr()
+    rcX86AType = 0
+    rcX86ADisp = 0
+    if rcX86Mod == 3
+        return
+    end
+    if rcX86Mod == 0 && rcX86Rm == 5
+        rcX86AType = 1
+        rcX86ADisp = rcX86Disp32()
+        return
+    end
+    if rcX86Rm == 4
+        var sib: int = rcX86B()
+        var base: int = sib & 7
+        var idx: int = (sib >> 3) & 7
+        if rcX86Mod == 0 && base == 5
+            rcX86AType = 3
+            rcX86ADisp = rcX86Disp32()
+            return
+        end
+        if rcX86Mod == 1
+            rcX86ADisp = rcX86Disp8()
+        else
+            if rcX86Mod == 2
+                rcX86ADisp = rcX86Disp32()
+            end
+        end
+        if base == 4 && idx == 4
+            rcX86AType = 2
+        else
+            rcX86AType = 3
+        end
+        return
+    end
+    if rcX86Mod == 1
+        rcX86ADisp = rcX86Disp8()
+    else
+        if rcX86Mod == 2
+            rcX86ADisp = rcX86Disp32()
+        end
+    end
+    rcX86AType = 3
+end
+
+func rcX86Set(r: int, v: int, cst: int, has: int, imp: int)
+    if r < 0 || r > 15
+        return
+    end
+    rcX86Val[r] = v
+    rcX86Cst[r] = cst
+    rcX86HasCst[r] = has
+    rcX86Imp[r] = imp
+end
+
+func rcX86Const(v: int) -> int
+    var r: int = ssirNewReg(SSIR_T_INT, SSIR_K_TEMP, 0)
+    ssirEmit(SSIR_CONST, r, 0, 0, 0, v, 0, SSIR_T_INT)
+    return r
+end
+
+# lea [rip+..] -> строка/данные секции: пушим кусок секции blob'ом и
+# возвращаем SSA-указатель (SSIR_GSTR). 0 = цель не найдена.
+func rcX86GStr(target: int) -> int
+    var si: int = 0
+    var bp: int = 0
+    var ln: int = 0
+    while si < rcPeSecN
+        if rcPeSecRva[si] <= target
+            if target < rcPeSecRva[si] + rcPeSecSize[si]
+                bp = rcPeBuf + rcPeSecOff[si] + (target - rcPeSecRva[si])
+                ln = rcPeSecSize[si] - (target - rcPeSecRva[si])
+            end
+        end
+        si = si + 1
+    end
+    if bp == 0
+        return 0
+    end
+    if ln <= 0
+        return 0
+    end
+    var bi: int = rcBlobPush(bp, ln)
+    if bi < 0
+        return 0
+    end
+    var gr: int = ssirNewReg(SSIR_T_PTR, SSIR_K_TEMP, 0)
+    ssirEmit(SSIR_GSTR, gr, 0, bi, 0, 0, 0, SSIR_T_PTR)
+    return gr
+end
+
+# Диспетчеризация вызова через IAT-импорт (регистр r) на Linux-билтины.
+func rcX86Call(r: int) -> int
+    var name: int = rcX86Imp[r]
+    if name == 0
+        rcX86Err = 20
+        return 1
+    end
+    if sEq(name, "GetStdHandle") == 1
+        # STD_INPUT (-10=0xFFFFFFF4) -> fd 0, STD_ERROR (-12=0xFFFFFFF6) -> 2,
+        # STD_OUTPUT (-11=0xFFFFFFF5) и прочее -> fd 1
+        var fd: int = 1
+        if rcX86HasCst[1] == 1
+            var cv: int = rcX86Cst[1] & 0xFFFFFFFF
+            if cv == 0xFFFFFFF4
+                fd = 0
+            else
+                if cv == 0xFFFFFFF6
+                    fd = 2
+                end
+            end
+        end
+        rcX86Set(0, rcX86Const(fd), fd, 1, 0)
+        return 0
+    end
+    if sEq(name, "WriteFile") == 1
+        # (rcx=hFile, rdx=buf, r8=len, r9=written): печатаем rdx-строку
+        var buf: int = rcX86Val[2]
+        if buf == 0
+            rcX86Err = 21
+            return 1
+        end
+        ssirEmit(SSIR_ARG, 0, 0, buf, 0, 0, 0, SSIR_T_PTR)
+        ssirEmit(SSIR_BCALL, 0, 0, 1, 0, 0, SSIR_B_PRINT_STR, 0)
+        rcX86Set(0, rcX86Const(0), 0, 1, 0)
+        return 0
+    end
+    if sEq(name, "ExitProcess") == 1
+        var code: int = rcX86Val[1]
+        if code == 0
+            code = rcX86Const(0)
+        end
+        ssirEmit(SSIR_ARG, 0, 0, code, 0, 0, 0, SSIR_T_INT)
+        ssirEmit(SSIR_BCALL, 0, 0, 1, 0, 0, SSIR_B_EXIT, 0)
+        rcX86ExitSeen = 1
+        return 0
+    end
+    rcX86Err = 22
+    return 1
 end
 
 func rcX86Run(start: int, stop: int, retTC: int, cur: int) -> int
+    rcX86Err = 0
+    rcX86Off = start
+    rcX86End = stop
+    rcX86RetTC = retTC
+    rcX86Cur = cur
+    rcX86ExitSeen = 0
+    rcX86Stop = 0
+    rcX86RetEmitted = 0
+    rcX86RetVal = 0
+    var i: int = 0
+    while i < 16
+        rcX86Imp[i] = 0
+        rcX86HasCst[i] = 0
+        rcX86Cst[i] = 0
+        i = i + 1
+    end
+    i = 0
+    while i < 512
+        rcX86StkHas[i] = 0
+        i = i + 1
+    end
+    ssirCurBlk = cur
+    while rcX86Off < rcX86End
+        if rcX86ExitSeen != 0
+            break
+        end
+        if rcX86RetEmitted != 0
+            break
+        end
+        var op: int = rcX86B()
+        var rex: int = 0
+        if op >= 0x40 && op <= 0x4F
+            rex = op
+            op = rcX86B()
+        end
+        var rexB: int = rex & 1
+        var rexR: int = (rex >> 2) & 1
+        if op == 0x90
+            # nop
+        end
+        if op == 0xC3
+            rcX86Ret()
+        end
+        if op >= 0xB8 && op <= 0xBF
+            var rdA: int = (op - 0xB8) + rexB * 8
+            var immA: int = rcX86Imm32()
+            rcX86Set(rdA, rcX86Const(immA), immA, 1, 0)
+        end
+        if op == 0xC7
+            rcX86ReadModrm()
+            rcX86Addr()
+            var immB: int = rcX86Imm32()
+            if rcX86Mod == 3
+                var rdB: int = rcX86Rm + rexB * 8
+                rcX86Set(rdB, rcX86Const(immB), immB, 1, 0)
+            else
+                if rcX86AType == 2
+                    if rcX86ADisp >= 0
+                        if rcX86ADisp < 512
+                            rcX86Stk[rcX86ADisp] = rcX86Const(immB)
+                            rcX86StkHas[rcX86ADisp] = 1
+                        end
+                    end
+                end
+            end
+        end
+        if op == 0x83
+            rcX86ReadModrm()
+            rcX86Addr()
+            var immC: int = rcX86Disp8()
+            if rcX86Mod != 3
+                rcX86Stop = op
+                break
+            end
+            var rdC: int = rcX86Rm + rexB * 8
+            if rdC != 4
+                if rcX86Reg == 0 || rcX86Reg == 5
+                    var nvA: int = ssirNewReg(SSIR_T_INT, SSIR_K_TEMP, 0)
+                    var cvA: int = rcX86Const(immC)
+                    var bopA: int = SSIR_ADD
+                    if rcX86Reg == 5
+                        bopA = SSIR_SUB
+                    end
+                    var bvA: int = rcX86Val[rdC]
+                    if bvA == 0
+                        rcX86Err = 23
+                        return 1
+                    end
+                    ssirEmit(SSIR_BIN, nvA, bvA, cvA, 0, 0, bopA, SSIR_T_INT)
+                    rcX86Set(rdC, nvA, 0, 0, 0)
+                end
+            end
+        end
+        if op == 0x89
+            rcX86ReadModrm()
+            rcX86Addr()
+            var srcA: int = rcX86Reg + rexR * 8
+            if rcX86Mod == 3
+                var dstA: int = rcX86Rm + rexB * 8
+                rcX86Set(dstA, rcX86Val[srcA], rcX86Cst[srcA], rcX86HasCst[srcA], rcX86Imp[srcA])
+            else
+                if rcX86AType == 2
+                    if rcX86ADisp >= 0
+                        if rcX86ADisp < 512
+                            rcX86Stk[rcX86ADisp] = rcX86Val[srcA]
+                            rcX86StkHas[rcX86ADisp] = 1
+                        end
+                    end
+                end
+            end
+        end
+        if op == 0x8B
+            rcX86ReadModrm()
+            rcX86Addr()
+            var dstB: int = rcX86Reg + rexR * 8
+            if rcX86Mod == 3
+                var srcB: int = rcX86Rm + rexB * 8
+                rcX86Set(dstB, rcX86Val[srcB], rcX86Cst[srcB], rcX86HasCst[srcB], rcX86Imp[srcB])
+            end
+            if rcX86AType == 1
+                var nextRva: int = rcPeOffToRva(rcX86Off)
+                if nextRva < 0
+                    rcX86Err = 5
+                    return 1
+                end
+                var tgt: int = nextRva + rcX86ADisp
+                var ii: int = rcPeImpBySlot(tgt)
+                if ii < 0
+                    rcX86Err = 6
+                    return 1
+                end
+                rcX86Set(dstB, 0, 0, 0, rcPeImpName[ii])
+            end
+        end
+        if op == 0x8D
+            rcX86ReadModrm()
+            rcX86Addr()
+            var dstC: int = rcX86Reg + rexR * 8
+            if rcX86AType == 1
+                var nextRva: int = rcPeOffToRva(rcX86Off)
+                if nextRva < 0
+                    rcX86Err = 5
+                    return 1
+                end
+                var gr: int = rcX86GStr(nextRva + rcX86ADisp)
+                if gr == 0
+                    rcX86Err = 7
+                    return 1
+                end
+                rcX86Set(dstC, gr, 0, 0, 0)
+            end
+        end
+        if op == 0xFF
+            rcX86ReadModrm()
+            if rcX86Reg == 2
+                if rcX86Mod == 3
+                    if rcX86Call(rcX86Rm + rexB * 8) != 0
+                        return 1
+                    end
+                end
+            end
+        end
+    end
+    if rcX86Err != 0
+        return 1
+    end
     return 0
 end
 
 func rcX86Ret()
     ssirTermRet(rcX86RetVal)
     rcX86RetEmitted = 1
-end
-
-func rcX86Loop() -> int
-    var si: int = 0
-    while si < 4
-        si = si + 1
-    end
-    return 0
 end
