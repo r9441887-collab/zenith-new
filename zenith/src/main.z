@@ -269,8 +269,8 @@ func mCodegen(outPath: int, exeDir: int, isoPath: int, flags: int) -> int
         cgSsaMode = 1
     end
     var t: int = pAppType()
-    if t != 8 && t != 3 && t != 4 && t != APP_PS5
-        eprintln("Codegen error: пока поддерживаются 'app linux', 'app bios', 'app bare' и 'app ps5' (слой 1)")
+    if t != 8 && t != 3 && t != 4 && t != APP_PS5 && t != APP_PS4
+        eprintln("Codegen error: пока поддерживаются 'app linux', 'app bios', 'app bare', 'app ps5' и 'app ps4' (слой 1)")
         return 1
     end
     cgObjOutput = gProgObj
@@ -304,12 +304,13 @@ func mCodegen(outPath: int, exeDir: int, isoPath: int, flags: int) -> int
         eprintln(cgErrText())
         return 1
     end
-    # app ps5: готовый ELF64 оборачивается в SCE SELF-контейнер (магия
-    # 0xEEF51454, структура по OpenOrbis make_fself.py). Оба пути кодогенерации
-    # — классический и --ir-ssa — заканчиваются здесь, с cgImg в руках,
+    # app ps5 / app ps4: готовый ELF64 оборачивается в SCE SELF-контейнер.
+    # PS5 — магия 0xEEF51454; PS4 — та же раскладка, но магия 0x1D3D154F
+    # (первые 4 байта контейнера заменяются). Оба пути кодогенерации —
+    # классический и --ir-ssa — заканчиваются здесь, с cgImg в руках,
     # поэтому обёртка ставится ровно в одной точке. --obj/--ko/--lib дают
     # неисполняемый образ, оборачивать его в SELF бессмысленно.
-    if t == APP_PS5 && cgObjOutput == 0 && cgKoDriverFlag == 0 && cgLibOutput == 0
+    if (t == APP_PS5 || t == APP_PS4) && cgObjOutput == 0 && cgKoDriverFlag == 0 && cgLibOutput == 0
         cgWrapSelf()
         if cgHasErr() != 0
             eprint("Codegen error: ")
@@ -371,6 +372,9 @@ const APP_ANDROID: int = 9
 # SCE SELF для PlayStation 5: ELF64, обёрнутый в контейнер с магией
 # 0xEEF51454 (см. cgWrapSelf в src/cg_elf.z), выход получил расширение .self.
 const APP_PS5: int = 10
+# SCE SELF для PlayStation 4: та же раскладка контейнера, что у PS5, но
+# первая запись (магия) заменяется на PS4-значение 0x1D3D154F (см. cgWrapSelf).
+const APP_PS4: int = 11
 
 # Arch ids — enum class Arch in src/ast.h, declaration order
 const ARCH_X86_64: int = 2
@@ -2737,7 +2741,7 @@ func cmdBuild(libModeIn: int, bugOn: int, bugStrict: int, argc: int, argv: int) 
     if t == APP_WASM
         sSet(&gOut, mkExt(&gOut, ".wasm"))
     end
-    if t == APP_PS5 && gProgObj == 0 && gProgKo == 0
+    if (t == APP_PS5 || t == APP_PS4) && gProgObj == 0 && gProgKo == 0
         sSet(&gOut, mkExt(&gOut, ".self"))
     end
 
@@ -2810,6 +2814,9 @@ func printUsage() -> int
     oLine("                     app efi | bare | bios | wasm | console | gui ...")
     oLine("                     'app ps5' emits an ELF64 wrapped in an unsigned SCE SELF")
     oLine("                     container (magic 54 14 F5 EE); output gets a .self extension")
+    oLine("                     'app ps4' emits the same ELF64 wrapped in an unsigned SCE SELF")
+    oLine("                     container with the first four bytes (magic) replaced by the PS4")
+    oLine("                     value (4F 15 3D 1D = 0x1D3D154F); output gets a .self extension")
     oLine("                     'app android' emits a static arm64-v8a ELF (API 21+); see")
     oLine("                     release/документация/21_android.txt")
     oLine("  zenith new <name>                   Create a new project")
@@ -4184,7 +4191,7 @@ func main(argc: int, argv: int) -> int
             sSet(&gOut, mkExt(&gOut, ".wasm"))
         end
     end
-    if t == APP_PS5 && gProgObj == 0 && gProgKo == 0
+    if (t == APP_PS5 || t == APP_PS4) && gProgObj == 0 && gProgKo == 0
         if sEq(&gOut, "a.exe") || mSLen(&gOut) == 0
             sSet(&gOut, "a.self")
         else

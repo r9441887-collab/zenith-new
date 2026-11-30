@@ -44,6 +44,11 @@ const CG_PF_R = 4
 # app ps5 (APP_PS5 в src/main.z): ELF64 + SCE SELF-контейнер, см. cgWrapSelf.
 const CG_APP_PS5 = 10
 
+# app ps4 (APP_PS4 в src/main.z): та же раскладка контейнера, что и у PS5
+# (см. cgWrapSelf), но магия другая: 0x1D3D154F вместо 0xEEF51454. Для `app ps4`
+# первые 4 байта контейнера (блок common header <4s4B>) заменяются на PS4-магию.
+const CG_APP_PS4 = 11
+
 const CG_DT_NULL = 0
 const CG_DT_NEEDED = 1
 const CG_DT_STRTAB = 5
@@ -1308,7 +1313,10 @@ end
 
 func cgSysNr(nr: int) -> int
     var n: int = nr
-    if cgH(H_APPTYPE) == CG_APP_PS5
+    # PS5 и PS4 используют BSD-ядра (Orbis/FreeBSD-подобные) с иными номерами
+    # сисколов, чем Linux — маппим их на BSD-таблицу. Для PS4 та же раскладка,
+    # что у PS5, только магия контейнера в первой записи другая (0x1D3D154F).
+    if cgH(H_APPTYPE) == CG_APP_PS5 || cgH(H_APPTYPE) == CG_APP_PS4
         n = cgSysBsdNr(nr)
     end
     return n
@@ -6776,9 +6784,10 @@ func cgGenerateWide()
     # codegen.cpp:8575: isLinux/sysvAbi следуют только из appType
     cgIsLinux = 0
     cgSysvAbi = 0
-    # app ps5 идёт по ELF64-ветке (как linux): контейнер SCE SELF
-    # собирается поверх уже готового ELF в cgWrapSelf().
-    if cgH(H_APPTYPE) == 8 || cgH(H_APPTYPE) == CG_APP_PS5
+    # app ps5 / app ps4 идут по ELF64-ветке (как linux): контейнер SCE SELF
+    # собирается поверх уже готового ELF в cgWrapSelf() (магия PS5 — 0xEEF51454,
+    # для PS4 — первая запись заменяется на 0x1D3D154F).
+    if cgH(H_APPTYPE) == 8 || cgH(H_APPTYPE) == CG_APP_PS5 || cgH(H_APPTYPE) == CG_APP_PS4
         cgIsLinux = 1
         cgSysvAbi = 1
     end
@@ -7418,11 +7427,17 @@ func cgWrapSelf()
     cgSelfBuf = sb
 
     # ---- common header <4s4B> ----
+    # Магия контейнера зависит от цели: PS5 — 0xEEF51454 (байты 54 14 F5 EE),
+    # PS4 — 0x1D3D154F (байты 4F 15 3D 1D); для `app ps4` первые 4 байта
+    # (блок common header) заменяются на PS4-магию. Остальная часть общего
+    # заголовка (<4s4B> = magic + version/mode/endian/attribs) заполняется
+    # одинаково для обеих целей.
+    var cgSelfMagic: int = 0xEEF51454
+    if cgH(H_APPTYPE) == CG_APP_PS4
+        cgSelfMagic = 0x1D3D154F
+    end
     cgSelfSeek(0)
-    cgSelfU8(0x54)
-    cgSelfU8(0x14)
-    cgSelfU8(0xF5)
-    cgSelfU8(0xEE)
+    cgSelfU32(cgSelfMagic)
     cgSelfU8(0x00)
     cgSelfU8(0x01)
     cgSelfU8(0x01)
