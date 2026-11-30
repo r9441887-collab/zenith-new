@@ -3487,40 +3487,44 @@ func rangeForOp(o: int, C: int) -> Ival
     return ivTop()
 end
 
+# Операторы в AST — интернированные string-id (azStrLit), а не сырые
+# литералы-указатели: bfStrIs/bfStrLen читают id из таблицы строк. Поэтому
+# инвертирование/перестановка обязаны интернировать результат, иначе
+# bfStrLen получает указатель и компилятор падает.
 func negOp(o: int) -> int
     if bfStrIs(o, "==") == 1
-        return "!="
+        return azStrLit("!=")
     end
     if bfStrIs(o, "!=") == 1
-        return "=="
+        return azStrLit("==")
     end
     if bfStrIs(o, "<") == 1
-        return ">="
+        return azStrLit(">=")
     end
     if bfStrIs(o, "<=") == 1
-        return ">"
+        return azStrLit(">")
     end
     if bfStrIs(o, ">") == 1
-        return "<="
+        return azStrLit("<=")
     end
     if bfStrIs(o, ">=") == 1
-        return "<"
+        return azStrLit("<")
     end
     return o
 end
 
 func swapOp(o: int) -> int
     if bfStrIs(o, "<") == 1
-        return ">"
+        return azStrLit(">")
     end
     if bfStrIs(o, "<=") == 1
-        return ">="
+        return azStrLit(">=")
     end
     if bfStrIs(o, ">") == 1
-        return "<"
+        return azStrLit("<")
     end
     if bfStrIs(o, ">=") == 1
-        return "<="
+        return azStrLit("<=")
     end
     return o
 end

@@ -84,10 +84,10 @@ func cgErrIsPlain() -> int
     return cgErrPlain
 end
 
-# ---- линейное распределение регистров и спиллинг (движок в iralloc.z) ----
-# iralloc.z сплайсится ровно один раз: у него нет собственных `use`, поэтому
+# ---- линейное распределение регистров и спиллинг (движок в alloc.z) ----
+# alloc.z сплайсится ровно один раз: у него нет собственных `use`, поэтому
 # ромба в use-графе не возникает (parseRun не дедуплицирует модули).
-use iralloc
+use alloc
 
 # ---- expression walk helpers ----
 
@@ -1577,7 +1577,7 @@ func cgEmitBinaryInt(op: int, left: int, right: int) -> int
 
     if tempReg < 0
         # Давление на пул: свободных GP-регистров нет. Профессиональный
-        # спилл-фолбэк из iralloc.z: парковка левого операнда на стек,
+        # спилл-фолбэк из alloc.z: парковка левого операнда на стек,
         # обход правого поддерева с освобождённым регистром и комбайн
         # с правым операндом-памятью. Обычный путь ниже не меняет ни байта.
         return iaSpillBinaryGP(op, leftReg, right, ptrStride)
@@ -1988,7 +1988,7 @@ func cgEmitBinaryFloat(op: int, left: int, right: int) -> int
     else
         leftXmm = cgEmitFloatExpr(left)
     end
-    # Давление на XMM-файл (все 8 заняты): фолбэк iralloc.z — парковка левого
+    # Давление на XMM-файл (все 8 заняты): фолбэк alloc.z — парковка левого
     # операнда, обход правого и комбайн с памятью. Обычный путь не меняется.
     if leftSpilled == 0 && iaFreeXmm() == 0
         return iaSpillBinaryXmm(op, leftXmm, right)
@@ -9535,10 +9535,30 @@ func cgEmitFunction(fid: int) -> int
     end
     var paramBytes: int = cgParamBytes
     var frameSize: int = cgFrameSize
+    var hasLocals: int = cgLocals - paramBytes - 48
+    # Полное удаление спиллов фрейма: нет ни параметров, ни локальных — резерв
+    # спиллов (48) и `sub rsp,frameSize` не нужны вовсе (оставляем только
+    # push/pop rbp). Для функций с параметрами или локальными — cgFrameSize.
+    if hasLocals == 0 && paramBytes == 0
+        frameSize = 0
+    end
 
-    # ---- prologue: push rbp; push rbx; mov rbp,rsp; sub rsp,frameSize ----
+    # Выравнивание стека на 16 (ABI): push rbx эмитируется только при
+    # hasLocals, а cgFrameSize всегда ≡8 (mod16). С push rbx (push rbp+push rbx
+    # = -16) это даёт rsp%16==0; БЕЗ push rbx (параметры есть, локальных нет)
+    # после push rbp rsp%16==0, и sub rsp,(≡8) оставляет rsp%16==8 — тогда
+    # SSE movaps в спиллах (spillRegs / встроенные http_*) падает с SIGSEGV.
+    # Такой кадр округляем до кратного 16 (эпилог ниже использует тот же
+    # frameSize — add rsp симметрично).
+    if hasLocals == 0 && frameSize > 0 && frameSize % 16 != 0
+        frameSize = frameSize + (16 - frameSize % 16)
+    end
+
+    # ---- prologue: push rbp; push rbx (если есть локальные); mov rbp,rsp; sub rsp,frameSize ----
     emit8(0x55)
-    emit8(0x53)
+    if hasLocals > 0
+        emit8(0x53)
+    end
     emit8(0x48)
     emit8(0x89)
     emit8(0xE5)
@@ -9665,7 +9685,7 @@ func cgEmitFunction(fid: int) -> int
 
     emitLabel(cgFuncEndLabel)
 
-    # ---- epilogue: add rsp,frameSize; pop rbx; pop rbp; ret ----
+    # ---- epilogue: add rsp,frameSize; pop rbx (если есть локальные); pop rbp; ret ----
     if frameSize > 0
         if frameSize <= 127
             emit8(0x48)
@@ -9679,7 +9699,9 @@ func cgEmitFunction(fid: int) -> int
             emit32(frameSize)
         end
     end
-    emit8(0x5B)
+    if hasLocals > 0
+        emit8(0x5B)
+    end
     emit8(0x5D)
     emit8(0xC3)
     return 0
@@ -10619,6 +10641,18 @@ func cgTryLinuxCall(c: int) -> int
                 end
             end
         end
+        # Массивный доступ a[i] имеет тип элемента — строковый массив (`[N]string`):
+        if isStringArg == 0
+            if cgTag(arg) == N_ARRAYACC
+                var vi2: int = cgVarFind(cgF(cgF(arg, 0), 0))
+                if vi2 >= 0
+                    var tp2: int = cgViType[vi2]
+                    if cgTk(tp2) == TK_STRING && cgTIsPtr(tp2) == 0
+                        isStringArg = 1
+                    end
+                end
+            end
+        end
 
         if isStringArg == 1
             # ================= строковый аргумент =================
@@ -10874,6 +10908,53 @@ func cgTryLinuxCall(c: int) -> int
             emit8(0x30)
         else
             # ================= целочисленный аргумент =================
+            # Константное сворачивание: аргумент-константа пишет знак + цифры
+            # напрямую (без цикла div по 10 и без стека) — значение известно.
+            if cgTag(arg) == N_NUMBER
+                var cv: int = cgNumVal(arg)
+                var cNeg: int = 0
+                if cv < 0
+                    cNeg = 1
+                end
+                var cAbs: int = 0
+                if cNeg == 1
+                    cAbs = 0 - cv
+                else
+                    cAbs = cv
+                end
+                if cNeg == 1
+                    emit8(0xB0)
+                    emit8(45)
+                    cgLinWriteOneByte(wfd)
+                end
+                if cAbs == 0
+                    emit8(0xB0)
+                    emit8(48)
+                    cgLinWriteOneByte(wfd)
+                else
+                    var cT: int = cAbs
+                    var cN: int = 1
+                    while cT >= 10
+                        cT = cT / 10
+                        cN = cN + 1
+                    end
+                    var cP: int = 1
+                    var cK: int = 1
+                    while cK < cN
+                        cP = cP * 10
+                        cK = cK + 1
+                    end
+                    var cI: int = 0
+                    while cI < cN
+                        var cD: int = (cAbs / cP) % 10
+                        emit8(0xB0)
+                        emit8(48 + cD)
+                        cgLinWriteOneByte(wfd)
+                        cP = cP / 10
+                        cI = cI + 1
+                    end
+                end
+            else
             var r: int = cgEmitExpr(arg)
             emitMovReg(0, r)
             freeReg(r)
@@ -10980,6 +11061,7 @@ func cgTryLinuxCall(c: int) -> int
             emit8(0x83)
             emit8(0xC4)
             emit8(0x20)
+            end
         end
 
         # ---- завершающий перевод строки ----
@@ -17330,7 +17412,15 @@ func cgTryVectorizeFor(s: int) -> int
     if cgTag(val) != N_BINARY
         return 0
     end
-    if cgStrIs(cgF(val, 2), "+") == 0
+    var vop: int = 0
+    if cgStrIs(cgF(val, 2), "+") == 1
+        vop = 1
+    else if cgStrIs(cgF(val, 2), "-") == 1
+        vop = 2
+    else if cgStrIs(cgF(val, 2), "*") == 1
+        vop = 3
+    end
+    if vop == 0
         return 0
     end
     var la: int = cgF(val, 0)
@@ -17429,7 +17519,13 @@ func cgTryVectorizeFor(s: int) -> int
     # movdqu xmm0,[a+i*4]; movdqu xmm1,[b+i*4]; paddd; movdqu [c+i*4]
     emitMovdquLoadQ(0, baseA, iv)
     emitMovdquLoadQ(1, baseB, iv)
-    emitPaddq(0, 1)
+    if vop == 1
+        emitPaddq(0, 1)
+    else if vop == 2
+        emitPsubq(0, 1)
+    else
+        emitPmuld(0, 1)
+    end
     emitMovdquStoreQ(baseC, iv, 0)
     freeReg(baseA)
     freeReg(baseB)

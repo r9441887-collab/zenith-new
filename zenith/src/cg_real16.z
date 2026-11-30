@@ -1,0 +1,655 @@
+# src/cg_real16.z — чистый 16-битный real-mode бэкенд (asm_word_size: 16).
+#
+# Порт src/codegen_real16.cpp (393 строки). Байт-в-байт с C++:
+#   * значения живут в аккумуляторе ax (результат всегда в ax);
+#   * локальные/параметры — [bp+disp8] (C++ кастует offset к int8_t, поэтому
+#     смещения > 127 обрезаются — воспроизводим это же поведение);
+#   * глобалы — абсолютные 16-битные адреса от ORG 0x7C00, патчатся в
+#     cgR16BuildImage();
+#   * вызовы — push аргументов справа налево, call rel16, add sp,N;
+#   * переходы — E9/0F 8x с rel16 (собственная таблица, cgFixPush/apply
+#     патчат rel32 и здесь не подходят).
+#
+# Образ: [code][strings][globals (2B each)][u32 entry]["Zenith"], ORG 0x7C00.
+# В отличие от BIOS-образа здесь НЕТ buildImportData: пул строк содержит
+# только литералы из collectStrings, глобалов ровно по 2 байта на запись.
+#
+# Use-chain: cg_elf -> cg_bios -> cg_real16 -> cg_expr -> ...
+use cg_expr
+
+# ============================== состояние ============================
+# real16JmpFixups (по функции), real16CallFixups/real16GlobalFixups (до
+# сборки образа), real16LoopStack.
+var cgR16JmpN: int = 0
+var cgR16JmpPos: [65536]int
+var cgR16JmpLabel: [65536]int
+
+var cgR16CallN: int = 0
+var cgR16CallPos: [65536]int
+var cgR16CallName: [65536]int
+
+var cgR16GlobalN: int = 0
+var cgR16GlobalPos: [65536]int
+var cgR16GlobalName: [65536]int
+
+var cgR16LoopN: int = 0
+var cgR16LoopTop: [128]int
+var cgR16LoopEnd: [128]int
+
+var cgR16Entry: int = 0
+
+func cgR16Reset()
+    cgR16JmpN = 0
+    cgR16CallN = 0
+    cgR16GlobalN = 0
+    cgR16LoopN = 0
+    cgR16Entry = 0
+end
+
+func cgR16JmpPush(at: int, lab: int)
+    if cgR16JmpN < 65536
+        cgR16JmpPos[cgR16JmpN] = at
+        cgR16JmpLabel[cgR16JmpN] = lab
+        cgR16JmpN = cgR16JmpN + 1
+    end
+end
+
+func cgR16CallPush(at: int, name: int)
+    if cgR16CallN < 65536
+        cgR16CallPos[cgR16CallN] = at
+        cgR16CallName[cgR16CallN] = name
+        cgR16CallN = cgR16CallN + 1
+    end
+end
+
+func cgR16GlobalPush(at: int, name: int)
+    if cgR16GlobalN < 65536
+        cgR16GlobalPos[cgR16GlobalN] = at
+        cgR16GlobalName[cgR16GlobalN] = name
+        cgR16GlobalN = cgR16GlobalN + 1
+    end
+end
+
+func cgR16LoopPush(top: int, endL: int)
+    if cgR16LoopN < 128
+        cgR16LoopTop[cgR16LoopN] = top
+        cgR16LoopEnd[cgR16LoopN] = endL
+        cgR16LoopN = cgR16LoopN + 1
+    end
+end
+
+func cgR16LoopPop()
+    if cgR16LoopN > 0
+        cgR16LoopN = cgR16LoopN - 1
+    end
+end
+
+# emitReal16Jmp (codegen_real16.cpp:48)
+func cgR16Jmp(label: int)
+    emit8(0xE9)
+    emit16(0)
+    cgR16JmpPush(cgCodeLen - 2, label)
+end
+
+# emitReal16Jcc (codegen_real16.cpp:53): cond — ZAST-строка оператора.
+func cgR16Jcc(cond: int, label: int)
+    var cc: int = 0x84
+    if cgStrEqId(cond, "==") == 1 || cgStrEqId(cond, "=") == 1
+        cc = 0x84
+    else if cgStrEqId(cond, "!=") == 1 || cgStrEqId(cond, "!") == 1
+        cc = 0x85
+    else if cgStrEqId(cond, "<") == 1
+        cc = 0x8C
+    else if cgStrEqId(cond, "<=") == 1
+        cc = 0x8E
+    else if cgStrEqId(cond, ">") == 1
+        cc = 0x8F
+    else if cgStrEqId(cond, ">=") == 1
+        cc = 0x8D
+    end
+    emit8(0x0F)
+    emit8(0x80 | cc)
+    emit16(0)
+    cgR16JmpPush(cgCodeLen - 2, label)
+end
+
+# resolve the function-local rel16 jump fixups (codegen_real16.cpp:140..147)
+func cgR16ResolveJmps()
+    var i: int = 0
+    while i < cgR16JmpN
+        var at: int = cgR16JmpPos[i]
+        var lab: int = cgR16JmpLabel[i]
+        var target: int = 0
+        if lab >= 0 && lab < 65536
+            target = cgLabelPos[lab]
+        end
+        if target < 0
+            target = 0
+        end
+        var rel: int = target - (at + 2)
+        poke8(cgCode + at, rel & 0xFF)
+        poke8(cgCode + at + 1, (rel >> 8) & 0xFF)
+        i = i + 1
+    end
+    cgR16JmpN = 0
+end
+
+# ============================== entry ================================
+# emitReal16Entry (codegen_real16.cpp:65)
+func cgEmitReal16Entry()
+    cgR16Entry = cgCodeLen
+    emit8(0xFA)                    # cli
+    emit8(0xBC)                    # mov sp, 0x9C00
+    emit16(0x9C00)
+    # C++ emitReal16Entry runs BEFORE any emitReal16Function, so
+    # funcOffsets.count("main") is always 0 here and the entry always calls
+    # prog.functions[0] (even if it is not main). Reproduce that exactly.
+    var entryName: int = cgStrSynth("main")
+    var fs: int = cgH(H_FUNCS)
+    var fl: int = cgH(H_FUNCS + 1)
+    if fl > 0
+        entryName = cgF(cgSide(fs), 0)
+    end
+    emit8(0xE8)
+    emit16(0)
+    cgR16CallPush(cgCodeLen - 2, entryName)
+    emit8(0xF4)                    # hlt
+    emit8(0xEB)                    # jmp $-2
+    emit8(0xFD)
+end
+
+# ============================== frame ================================
+# emitReal16Function (codegen_real16.cpp:89)
+func cgEmitReal16Function(fid: int)
+    cgFuncOffsetPut(cgF(fid, 0), cgCodeLen)
+    cgVarClear()
+    cgLocals = 0
+
+    # params: [bp+4], [bp+6], ... (2-byte return address)
+    var ps: int = cgF(fid, 1)
+    var pl: int = cgF(fid, 2)
+    var pn: int = pl / 7
+    var i: int = 0
+    while i < pn
+        var w: int = ps + i * 7
+        cgVarPut(cgSide(w), 4 + i * 2, cgSideBase + (w + 1) * 4, 0, 0, 0)
+        cgLocals = cgLocals + 2
+        i = i + 1
+    end
+
+    # locals: only top-level VarDecls (C++ walks func->body.stmts directly)
+    var bs: int = cgF(fid, 9)
+    var bl: int = cgF(fid, 10)
+    var j: int = 0
+    while j < bl
+        var sid: int = cgSide(bs + j)
+        if cgTag(sid) == N_VARDECL
+            cgLocals = cgLocals + 2
+            cgVarPut(cgF(sid, 0), -cgLocals, cgFAddr(sid, 1), 0, cgF(sid, 9), cgArrN(cgF(sid, 8)))
+        end
+        j = j + 1
+    end
+
+    var frame: int = (cgLocals + 1) & ~1
+    cgFuncEndLabel = newLabel()
+    cgR16JmpN = 0
+    cgR16LoopN = 0
+
+    emit8(0x55)                    # push bp
+    emit8(0x89)                    # mov bp, sp
+    emit8(0xE5)
+    if frame > 0
+        if frame <= 127
+            emit8(0x83)
+            emit8(0xEC)
+            emit8(frame)
+        else
+            emit8(0x81)
+            emit8(0xEC)
+            emit16(frame)
+        end
+    end
+
+    j = 0
+    while j < bl
+        cgEmitReal16Stmt(cgSide(bs + j))
+        j = j + 1
+    end
+
+    emitLabel(cgFuncEndLabel)
+    emit8(0x89)                    # mov sp, bp
+    emit8(0xEC)
+    emit8(0x5D)                    # pop bp
+    emit8(0xC3)                    # ret
+    cgR16ResolveJmps()
+end
+
+# ============================== expressions =========================
+# is `name` one of prog.globals? (C++ scans prog.globals directly)
+func cgR16IsGlobal(name: int) -> int
+    var gs: int = cgH(H_GLOBALS)
+    var gl: int = cgH(H_GLOBALS + 1)
+    var i: int = 0
+    while i < gl
+        var gid: int = cgSide(gs + i)
+        if gid != 0
+            if cgStrIdsEq(cgF(gid, 0), name) == 1
+                return 1
+            end
+        end
+        i = i + 1
+    end
+    return 0
+end
+
+# emitReal16Expr (codegen_real16.cpp:150)
+func cgEmitReal16Expr(e: int) -> int
+    if e == 0
+        return 0
+    end
+    var tg: int = cgTag(e)
+    if tg == N_NUMBER
+        emit8(0xB8)                # mov ax, imm16
+        emit16(cgNumVal(e) & 0xFFFF)
+        return 0
+    end
+    if tg == N_IDENT
+        var nm: int = cgF(e, 0)
+        var vi: int = cgVarFind(nm)
+        if vi >= 0
+            emit8(0x8B)            # mov ax,[bp+off]
+            emit8(0x46)
+            emit8(cgViOff[vi] & 0xFF)
+            return 0
+        end
+        if cgR16IsGlobal(nm) == 1
+            emit8(0xA1)            # mov ax,[imm16]
+            emit16(0)
+            cgR16GlobalPush(cgCodeLen - 2, nm)
+            return 0
+        end
+        cgErrSet("asm16: undefined variable")
+        return 0
+    end
+    if tg == N_BINARY
+        var left: int = cgF(e, 0)
+        var right: int = cgF(e, 1)
+        var op: int = cgF(e, 2)
+        cgEmitReal16Expr(left)
+        emit8(0x50)                # push ax (left)
+        cgEmitReal16Expr(right)
+        emit8(0x5B)                # pop bx (left)
+        if cgStrIs(op, "+") == 1
+            emit8(0x01)
+            emit8(0xD8)            # add ax,bx
+        else if cgStrIs(op, "-") == 1
+            emit8(0x29)
+            emit8(0xC3)            # sub bx,ax
+            emit8(0x89)
+            emit8(0xD8)            # mov ax,bx
+        else if cgStrIs(op, "*") == 1
+            emit8(0xF7)
+            emit8(0xE3)            # mul bx
+        else if cgStrIs(op, "&") == 1
+            emit8(0x21)
+            emit8(0xD8)            # and ax,bx
+        else if cgStrIs(op, "|") == 1
+            emit8(0x09)
+            emit8(0xD8)            # or ax,bx
+        else if cgStrIs(op, "^") == 1
+            emit8(0x31)
+            emit8(0xD8)            # xor ax,bx
+        else if cgStrIs(op, "==") == 1
+            emit8(0x39)
+            emit8(0xC3)
+            emit8(0x0F)
+            emit8(0x94)
+            emit8(0xC0)
+            emit8(0x98)            # cmp bx,ax; sete al; cbw
+        else if cgStrIs(op, "!=") == 1
+            emit8(0x39)
+            emit8(0xC3)
+            emit8(0x0F)
+            emit8(0x95)
+            emit8(0xC0)
+            emit8(0x98)
+        else if cgStrIs(op, "<") == 1
+            emit8(0x39)
+            emit8(0xC3)
+            emit8(0x0F)
+            emit8(0x9C)
+            emit8(0xC0)
+            emit8(0x98)
+        else if cgStrIs(op, ">") == 1
+            emit8(0x39)
+            emit8(0xC3)
+            emit8(0x0F)
+            emit8(0x9F)
+            emit8(0xC0)
+            emit8(0x98)
+        else if cgStrIs(op, "<=") == 1
+            emit8(0x39)
+            emit8(0xC3)
+            emit8(0x0F)
+            emit8(0x9E)
+            emit8(0xC0)
+            emit8(0x98)
+        else if cgStrIs(op, ">=") == 1
+            emit8(0x39)
+            emit8(0xC3)
+            emit8(0x0F)
+            emit8(0x9D)
+            emit8(0xC0)
+            emit8(0x98)
+        else
+            cgErrSet("asm16: unsupported operator")
+        end
+        return 0
+    end
+    if tg == N_CALL
+        cgEmitReal16Call(e)
+        return 0
+    end
+    cgErrSet("asm16: unsupported expression (result not implemented)")
+    return 0
+end
+
+# emitReal16Call (codegen_real16.cpp:205)
+func cgEmitReal16Call(c: int) -> int
+    var argc: int = cgCallArgc(c)
+    var i: int = argc - 1
+    while i >= 0
+        cgEmitReal16Expr(cgCallArg(c, i))
+        emit8(0x50)                # push ax
+        i = i - 1
+    end
+    emit8(0xE8)
+    emit16(0)
+    cgR16CallPush(cgCodeLen - 2, cgF(c, 0))
+    if argc > 0
+        var nb: int = argc * 2
+        if nb <= 127
+            emit8(0x83)
+            emit8(0xC4)
+            emit8(nb)              # add sp, imm8
+        else
+            emit8(0x81)
+            emit8(0xC4)
+            emit16(nb)             # add sp, imm16
+        end
+    end
+    return 0
+end
+
+# ============================== statements ==========================
+# emitReal16Stmt (codegen_real16.cpp:227)
+func cgEmitReal16Stmt(sid: int) -> int
+    if sid == 0
+        return 0
+    end
+    var tg: int = cgTag(sid)
+    if tg == N_RETURN
+        var rv: int = cgF(sid, 0)
+        if rv != 0
+            cgEmitReal16Expr(rv)
+        end
+        cgR16Jmp(cgFuncEndLabel)
+        return 0
+    end
+    if tg == N_ASM
+        var as: int = cgF(sid, 1)
+        var al: int = cgF(sid, 2)
+        var i: int = 0
+        while i < al
+            var w: int = as + i * 4
+            cgEmitAsm16Instr(cgSide(w), cgSide(w + 1), cgSide(w + 2), cgSide(w + 3))
+            i = i + 1
+        end
+        return 0
+    end
+    if tg == N_VARDECL
+        var init: int = cgF(sid, 7)
+        if init != 0
+            cgEmitReal16Expr(init)
+            var vi: int = cgVarFind(cgF(sid, 0))
+            if vi >= 0
+                emit8(0x89)        # mov [bp+off],ax
+                emit8(0x46)
+                emit8(cgViOff[vi] & 0xFF)
+            end
+        end
+        return 0
+    end
+    if tg == N_ASSIGN
+        var nm: int = cgF(sid, 0)
+        var idx: int = cgF(sid, 3)
+        var pathN: int = cgF(sid, 2)
+        if idx == 0 && pathN == 0
+            cgEmitReal16Expr(cgF(sid, 4))
+            var vi2: int = cgVarFind(nm)
+            if vi2 >= 0
+                emit8(0x89)
+                emit8(0x46)
+                emit8(cgViOff[vi2] & 0xFF)
+                return 0
+            end
+            if cgR16IsGlobal(nm) == 1
+                emit8(0xA3)        # mov [imm16],ax
+                emit16(0)
+                cgR16GlobalPush(cgCodeLen - 2, nm)
+                return 0
+            end
+            cgErrSet("asm16: undefined variable")
+            return 0
+        end
+        # C++ prints a warning and emits nothing for array/member assignment.
+        return 0
+    end
+    if tg == N_EXPRSTMT
+        cgEmitReal16Expr(cgF(sid, 0))
+        return 0
+    end
+    if tg == N_IF
+        var elseL: int = newLabel()
+        var endL: int = newLabel()
+        cgEmitReal16Expr(cgF(sid, 0))
+        emit8(0x3D)                # cmp ax, 0
+        emit16(0)
+        emit8(0x0F)                # jz else
+        emit8(0x84)
+        emit16(0)
+        cgR16JmpPush(cgCodeLen - 2, elseL)
+        var ts: int = cgF(sid, 1)
+        var tl: int = cgF(sid, 2)
+        var k: int = 0
+        while k < tl
+            cgEmitReal16Stmt(cgSide(ts + k))
+            k = k + 1
+        end
+        cgR16Jmp(endL)
+        emitLabel(elseL)
+        var es: int = cgF(sid, 3)
+        var el: int = cgF(sid, 4)
+        k = 0
+        while k < el
+            cgEmitReal16Stmt(cgSide(es + k))
+            k = k + 1
+        end
+        emitLabel(endL)
+        return 0
+    end
+    if tg == N_WHILE
+        var top: int = newLabel()
+        var wend: int = newLabel()
+        emitLabel(top)
+        cgEmitReal16Expr(cgF(sid, 0))
+        emit8(0x3D)
+        emit16(0)
+        emit8(0x0F)
+        emit8(0x84)
+        emit16(0)
+        cgR16JmpPush(cgCodeLen - 2, wend)
+        cgR16LoopPush(top, wend)
+        var ws: int = cgF(sid, 1)
+        var wl: int = cgF(sid, 2)
+        var j: int = 0
+        while j < wl
+            cgEmitReal16Stmt(cgSide(ws + j))
+            j = j + 1
+        end
+        cgR16LoopPop()
+        cgR16Jmp(top)
+        emitLabel(wend)
+        return 0
+    end
+    if tg == N_LOOP
+        var ltop: int = newLabel()
+        var lend: int = newLabel()
+        emitLabel(ltop)
+        cgR16LoopPush(ltop, lend)
+        var ls: int = cgF(sid, 0)
+        var ll: int = cgF(sid, 1)
+        var m: int = 0
+        while m < ll
+            cgEmitReal16Stmt(cgSide(ls + m))
+            m = m + 1
+        end
+        cgR16LoopPop()
+        cgR16Jmp(ltop)
+        emitLabel(lend)
+        return 0
+    end
+    if tg == N_BREAK
+        if cgR16LoopN > 0
+            cgR16Jmp(cgR16LoopEnd[cgR16LoopN - 1])
+        else
+            cgR16Jmp(cgFuncEndLabel)
+        end
+        return 0
+    end
+    if tg == N_CONTINUE
+        if cgR16LoopN > 0
+            cgR16Jmp(cgR16LoopTop[cgR16LoopN - 1])
+        else
+            cgR16Jmp(cgFuncEndLabel)
+        end
+        return 0
+    end
+    cgErrSet("asm16: unsupported statement")
+    return 0
+end
+
+# ============================== image ===============================
+# writeReal16Image (codegen_real16.cpp:341)
+func cgR16BuildImage()
+    cgImgReset()
+
+    # string pool: [bytes][0] per literal, no padding
+    var slen: int = 0
+    var i: int = 0
+    while i < cgStrPoolN
+        if cgStrPoolId[i] < 0
+            slen = slen + cgLitLen(cgStrPoolRaw[i]) + 1
+        else
+            slen = slen + cgStrLen(cgStrPoolId[i]) + 1
+        end
+        i = i + 1
+    end
+
+    var gcount: int = cgH(H_GLOBALS + 1)
+    var globalBase: int = 0x7C00 + cgCodeLen + slen
+
+    # resolve global fixups: absolute ORG-relative word address
+    i = 0
+    while i < cgR16GlobalN
+        var at: int = cgR16GlobalPos[i]
+        var gi: int = -1
+        var gs: int = cgH(H_GLOBALS)
+        var gl: int = cgH(H_GLOBALS + 1)
+        var k: int = 0
+        while k < gl
+            var gid: int = cgSide(gs + k)
+            if gid != 0
+                if cgStrIdsEq(cgF(gid, 0), cgR16GlobalName[i]) == 1
+                    gi = k
+                    k = gl
+                end
+            end
+            k = k + 1
+        end
+        if gi >= 0
+            var addr: int = globalBase + gi * 2
+            poke8(cgCode + at, addr & 0xFF)
+            poke8(cgCode + at + 1, (addr >> 8) & 0xFF)
+        end
+        i = i + 1
+    end
+
+    # resolve calls: rel16 = target - (pos+2)
+    i = 0
+    while i < cgR16CallN
+        var off: int = cgFuncOffsetFind(cgR16CallName[i])
+        if off >= 0
+            var rel: int = off - (cgR16CallPos[i] + 2)
+            poke8(cgCode + cgR16CallPos[i], rel & 0xFF)
+            poke8(cgCode + cgR16CallPos[i] + 1, (rel >> 8) & 0xFF)
+        end
+        i = i + 1
+    end
+
+    cgImgAppend(cgCode, cgCodeLen)
+
+    # strings
+    i = 0
+    while i < cgStrPoolN
+        if cgStrPoolId[i] < 0
+            var rp: int = cgStrPoolRaw[i]
+            var rn: int = cgLitLen(rp)
+            cgImgAppend(rp, rn)
+            cgImgPut8(0)
+        else
+            var sp: int = cgStrPtr(cgStrPoolId[i])
+            var sn: int = cgStrLen(cgStrPoolId[i])
+            if sn > 0
+                cgImgAppend(sp, sn)
+            end
+            cgImgPut8(0)
+        end
+        i = i + 1
+    end
+
+    # globals: one word each, zero-filled
+    i = 0
+    while i < gcount
+        cgImgPut16(0)
+        i = i + 1
+    end
+
+    cgImgPut32(cgR16Entry)
+    cgImgPut8(90)   # 'Z'
+    cgImgPut8(101)  # 'e'
+    cgImgPut8(110)  # 'n'
+    cgImgPut8(105)  # 'i'
+    cgImgPut8(116)  # 't'
+    cgImgPut8(104)  # 'h'
+end
+
+# ============================== driver ==============================
+# C++ generateWide's real16 branch (codegen.cpp:9058..9072) — после
+# computeStructLayouts/collectStrings/computeSectionRVAs, которые уже
+# сделал cgGenerateWide.
+func cgGenerateReal16()
+    cgR16Reset()
+    cgEmitReal16Entry()
+    var fs: int = cgH(H_FUNCS)
+    var fl: int = cgH(H_FUNCS + 1)
+    var i: int = 0
+    while i < fl
+        var fid: int = cgSide(fs + i)
+        if cgTag(fid) == N_FUNC && cgF(fid, 11) == 0
+            cgEmitReal16Function(fid)
+        end
+        i = i + 1
+    end
+    cgR16BuildImage()
+end

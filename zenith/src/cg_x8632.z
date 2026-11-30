@@ -1,0 +1,3514 @@
+# src/cg_x8632.z — 32-битный protected-mode бэкенд (порт
+# src/codegen_x8632.cpp целиком) для BIOS/real16-adjacent целей: flat-образ
+# с абсолютными disp32, cdecl-вызовы, аккумуляторная схема (результат всегда
+# в eax), x87 для float, VGA-телетайп и inline-билтины.
+#
+# Используется из BIOS-ветки (app bios, word size 32). Контейнер (flat-образ +
+# стабы + ISO) собирает слой cg_bios.z, здесь — только .text.
+#
+# Расширения сверх C++: сюда перенесён ВЕСЬ набор 32-битных билтинов плюс
+# bios_memory_map / bios_disk_read из codegen_bios.cpp (там они были только
+# в 64-битном BIOS-бэкенде).
+#
+# Use-chain: cg_elf -> cg_x8632 -> cg_bios -> cg_real16 -> cg_expr -> ...
+use cg_bios
+
+# ===================== state =====================
+
+# Хотя бы один print/vga_putc/vga_print во всей программе: entry гасит экран
+# один раз перед вызовом main.
+var x32ProgramPrints: int = 0
+
+# Телетайп-хелпер нужен и эмитирован; сюда собираются rel32-слоты вызовов.
+var x32TeleNeeded: int = 0
+var x32TeleEmitted: int = 0
+var x32TeleCallN: int = 0
+var x32TeleCallPos: [4096]int
+
+# Собственные стеки break/continue (не делим с x64-путём — они активны только
+# во время эмита x8632-функций).
+var x32BreakStack: [256]int
+var x32BreakN: int = 0
+var x32ContStack: [256]int
+var x32ContN: int = 0
+
+func x32LabelStacksReset()
+    x32BreakN = 0
+    x32ContN = 0
+end
+
+func x32BreakPush(l: int)
+    if x32BreakN < 256
+        x32BreakStack[x32BreakN] = l
+        x32BreakN = x32BreakN + 1
+    end
+end
+
+func x32BreakPop()
+    if x32BreakN > 0
+        x32BreakN = x32BreakN - 1
+    end
+end
+
+func x32ContPush(l: int)
+    if x32ContN < 256
+        x32ContStack[x32ContN] = l
+        x32ContN = x32ContN + 1
+    end
+end
+
+func x32ContPop()
+    if x32ContN > 0
+        x32ContN = x32ContN - 1
+    end
+end
+
+# ===================== регистры / база кадра =====================
+
+# mov reg, imm32 (B8+r)
+func emitX8632MovRegImm(r: int, v: int)
+    emit8(0xB8 + (r & 7))
+    emit32(v)
+end
+
+# mov reg, [ebp+off]
+func x32LoadBPImpl(r: int, off: int)
+    if off >= -128 && off <= 127
+        emit8(0x8B)
+        emit8(0x45 | ((r & 7) << 3))
+        emit8(off & 0xFF)
+    else
+        emit8(0x8B)
+        emit8(0x85 | ((r & 7) << 3))
+        emit32(off)
+    end
+end
+
+# mov [ebp+off], eax
+func x32StoreBPEaxImpl(off: int)
+    if off >= -128 && off <= 127
+        emit8(0x89)
+        emit8(0x45)
+        emit8(off & 0xFF)
+    else
+        emit8(0x89)
+        emit8(0x85)
+        emit32(off)
+    end
+end
+
+# mov [ebp+off], reg
+func x32StoreBPImpl(r: int, off: int)
+    if off >= -128 && off <= 127
+        emit8(0x89)
+        emit8(0x45 | ((r & 7) << 3))
+        emit8(off & 0xFF)
+    else
+        emit8(0x89)
+        emit8(0x85 | ((r & 7) << 3))
+        emit32(off)
+    end
+end
+
+# lea eax, [ebp+off]
+func x32LeaEaxBPImpl(off: int)
+    if off >= -128 && off <= 127
+        emit8(0x8D)
+        emit8(0x45)
+        emit8(off & 0xFF)
+    else
+        emit8(0x8D)
+        emit8(0x85)
+        emit32(off)
+    end
+end
+
+# mov eax, [disp32] — абсолютный load глобала в flat-образе
+func x32LoadGlobalEaxImpl(rva: int)
+    emit8(0x8B)
+    emit8(0x05)
+    cgPushGlobalFix(cgCodeLen, cgGlobalsRVA + rva)
+    emit32(0)
+end
+
+# mov [disp32], eax — абсолютный store глобала в flat-образе
+func x32StoreGlobalEaxImpl(rva: int)
+    emit8(0x89)
+    emit8(0x05)
+    cgPushGlobalFix(cgCodeLen, cgGlobalsRVA + rva)
+    emit32(0)
+end
+
+# eax *= stride (размер элемента для `p + k`, `p[k]`)
+func x32ScaleEax(stride: int)
+    if stride == 1
+        return
+    end
+    if stride == 2
+        emit8(0xC1)
+        emit8(0xE0)
+        emit8(0x01)
+        return
+    end
+    if stride == 4
+        emit8(0xC1)
+        emit8(0xE0)
+        emit8(0x02)
+        return
+    end
+    if stride == 8
+        emit8(0xC1)
+        emit8(0xE0)
+        emit8(0x03)
+        return
+    end
+    emit8(0x69)
+    emit8(0xC0)
+    emit32(stride)
+end
+
+# Отрицательный шаг for-цикла? Нужен, чтобы выбрать сравнение с границей:
+# countup выходит на `var >= end`, countdown — на `var <= end`.
+func x32ForStepIsNeg(step: int) -> int
+    if step == 0
+        return 0
+    end
+    if cgTag(step) == N_NUMBER
+        if cgNumVal(step) < 0
+            return 1
+        end
+        return 0
+    end
+    if cgTag(step) == N_UNARY && cgStrIs(cgF(step, 0), "-") == 1
+        if cgTag(cgF(step, 1)) == N_NUMBER
+            if cgNumVal(cgF(step, 1)) > 0
+                return 1
+            end
+        end
+    end
+    return 0
+end
+
+# N_MEMBER-путь: rev — буфер со strId полей в ОБРАТНОМ порядке (cgMemberPath),
+# rn — сколько их. eax += offset на каждом шаге; промежуточное POINTER-поле
+# разыменовывается, чтобы `n1.next.val` = [[n1+nextOff]+valOff].
+func x32WalkMemberPath(rootStruct: int, rev: int, rn: int)
+    var curStruct: int = rootStruct
+    var i: int = 0
+    while i < rn && i < 256
+        var si: int = cgSlFind(curStruct)
+        if si < 0
+            cgErrSet("x8632: unknown struct in member path")
+            return
+        end
+        var fieldName: int = peek32(rev + (rn - 1 - i) * 4)
+        var fr: int = cgSlField(si, fieldName)
+        if fr < 0
+            cgErrSet("x8632: unknown field in member path")
+            return
+        end
+        var off: int = cgSlFOff[fr]
+        if off != 0
+            if off >= -128 && off <= 127
+                emit8(0x83)
+                emit8(0xC0)
+                emit8(off & 0xFF)
+            else
+                emit8(0x05)
+                emit32(off)
+            end
+        end
+        if i + 1 < rn && cgSlFPtr[fr] != 0
+            emit8(0x8B)
+            emit8(0x00)
+        end
+        curStruct = cgTStruct(cgSlFType[fr])
+        i = i + 1
+    end
+end
+
+# N-функция по имени (не extern), либо 0
+func x32FuncByName(name: int) -> int
+    var fs: int = cgH(H_FUNCS)
+    var fl: int = cgH(H_FUNCS + 1)
+    var i: int = 0
+    while i < fl
+        var fid: int = cgSide(fs + i)
+        if cgTag(fid) == N_FUNC && cgStrIdsEq(cgF(fid, 0), name) == 1
+            if cgF(fid, 11) == 0
+                return fid
+            end
+        end
+        i = i + 1
+    end
+    return 0
+end
+
+# типовое-слово (6 ZAST-слов) параметра i функции-узла f, либо 0
+func x32ParamType(f: int, i: int) -> int
+    if f == 0
+        return 0
+    end
+    var n: int = cgF(f, 2) / 7
+    if i < 0 || i >= n
+        return 0
+    end
+    return cgSideBase + (cgF(f, 1) + i * 7 + 1) * 4
+end
+
+# ===================== локальные переменные кадра (32-бит) =====================
+
+# 32-битный вариант cgAllocStmts: слоты по 4 байта, массивы масштабируются
+# размером элемента, структуры — по своему лейауту (с выравниванием до 4).
+func x32AllocStmts(start: int, len: int)
+    var i: int = 0
+    while i < len
+        var sid: int = cgSide(start + i)
+        if sid != 0
+            var t: int = cgTag(sid)
+            if t == N_VARDECL
+                var fsz: int = 4
+                var tp: int = cgFAddr(sid, 1)
+                var arr: int = cgArrN(cgF(sid, 8))
+                if arr > 0
+                    fsz = cgArrayElemStride(tp) * arr
+                else
+                    if cgTk(tp) == TK_STRUCT && cgTIsPtr(tp) == 0
+                        var it: int = cgSlFind(cgTStruct(tp))
+                        if it >= 0
+                            fsz = cgSlSize[it]
+                            if fsz % 4 != 0
+                                fsz = fsz + 4 - (fsz % 4)
+                            end
+                        end
+                    else
+                        if cgTk(tp) == TK_VEC2
+                            fsz = 8
+                        else
+                            if cgTk(tp) == TK_VEC3
+                                fsz = 12
+                            else
+                                if cgTk(tp) == TK_COLOR
+                                    fsz = 16
+                                end
+                            end
+                        end
+                    end
+                end
+                cgLocals = cgLocals + fsz
+                cgVarPut(cgF(sid, 0), -cgLocals, tp, 0, cgF(sid, 9), arr)
+            else if t == N_FOR
+                if cgVarFind(cgF(sid, 0)) < 0
+                    cgLocals = cgLocals + 4
+                    cgVarPut(cgF(sid, 0), -cgLocals, &cgTyIntT, 0, 0, 0)
+                end
+                x32AllocStmts(cgF(sid, 4), cgF(sid, 5))
+            else if t == N_IF
+                x32AllocStmts(cgF(sid, 1), cgF(sid, 2))
+                x32AllocStmts(cgF(sid, 3), cgF(sid, 4))
+            else if t == N_WHILE
+                x32AllocStmts(cgF(sid, 1), cgF(sid, 2))
+            else if t == N_LOOP
+                x32AllocStmts(cgF(sid, 0), cgF(sid, 1))
+            else if t == N_SWITCH
+                var cs: int = cgF(sid, 1)
+                var cl: int = cgF(sid, 2)
+                var j: int = 0
+                while j < cl
+                    x32AllocStmts(cgSide(cs + j + 1), cgSide(cs + j + 2))
+                    j = j + 3
+                end
+            end
+        end
+        i = i + 1
+    end
+end
+
+# cdecl: параметр i лежит по [ebp+8+4*i]; локальные слоты уходят вниз от ebp.
+func x32SetupFunc(fid: int) -> int
+    cgVarClear()
+    cgPopulateGlobalVarInfos()
+    x32LabelStacksReset()
+    cgLocals = 0
+    cgCurFuncRetType = cgFAddr(fid, 3)
+    var ps: int = cgF(fid, 1)
+    var pl: int = cgF(fid, 2)
+    var n: int = pl / 7
+    if n > CG_PARAM_MAX
+        n = CG_PARAM_MAX
+    end
+    var k: int = 0
+    while k < n
+        var w: int = ps + k * 7
+        cgVarPut(cgSide(w), 8 + k * 4, cgSideBase + (w + 1) * 4, 0, 0, 0)
+        k = k + 1
+    end
+    x32AllocStmts(cgF(fid, 9), cgF(fid, 10))
+    return 0
+end
+
+# ===================== телетайп =====================
+
+# Вызов телетайп-хелпера: AL = символ, AH = атрибут (по умолчанию 7).
+func x32Tele()
+    x32TeleNeeded = 1
+    emit8(0xB4)
+    emit8(0x07)
+    emit8(0xE8)
+    if x32TeleCallN < 4096
+        x32TeleCallPos[x32TeleCallN] = cgCodeLen
+        x32TeleCallN = x32TeleCallN + 1
+    end
+    emit32(0)
+end
+
+# ===================== float (x87) =====================
+
+# eax-биты f32, бинарная операция. `left`/`right` — уже вычисленные биты.
+func cgX32FloatBinary(op: int, lf: int, rf: int)
+    var isCmp: int = 0
+    var isArith: int = 0
+    if cgStrIs(op, "<") == 1 || cgStrIs(op, ">") == 1 || cgStrIs(op, "<=") == 1 || cgStrIs(op, ">=") == 1 || cgStrIs(op, "==") == 1 || cgStrIs(op, "!=") == 1
+        isCmp = 1
+    end
+    if cgStrIs(op, "+") == 1 || cgStrIs(op, "-") == 1 || cgStrIs(op, "*") == 1 || cgStrIs(op, "/") == 1
+        isArith = 1
+    end
+    if isCmp == 0 && isArith == 0
+        cgErrSet("x8632: unsupported float operator")
+        return
+    end
+
+    emit8(0x50)
+    emitX8632MovRegImm(0, lf)
+    emit8(0x50)
+    emitX8632MovRegImm(0, rf)
+    emit8(0x50)
+    # [esp] = right bits, [esp+4] = left bits
+    emit8(0xD9)
+    emit8(0x04)
+    emit8(0x24)
+    emit8(0xD9)
+    emit8(0x44)
+    emit8(0x24)
+    emit8(0x04)
+
+    if isCmp != 0
+        emit8(0xDF)
+        emit8(0xE9)
+        emit8(0xDD)
+        emit8(0xD8)
+        var setcc: int = 0x95
+        if cgStrIs(op, "<") == 1
+            setcc = 0x92
+        end
+        if cgStrIs(op, ">") == 1
+            setcc = 0x97
+        end
+        if cgStrIs(op, "<=") == 1
+            setcc = 0x96
+        end
+        if cgStrIs(op, ">=") == 1
+            setcc = 0x93
+        end
+        if cgStrIs(op, "==") == 1
+            setcc = 0x94
+        end
+        emit8(0x0F)
+        emit8(setcc)
+        emit8(0xC0)
+        emit8(0x0F)
+        emit8(0xB6)
+        emit8(0xC0)
+        emit8(0x83)
+        emit8(0xC4)
+        emit8(0x08)
+    else
+        # st0 = left, st1 = right. FSUBP/FDIVP дают right OP left, поэтому
+        # вычитание/деление — обратные формы: FSUBRP = DE E1, FDIVRP = DE F1.
+        if cgStrIs(op, "+") == 1
+            emit8(0xDE)
+            emit8(0xC1)
+        else
+            if cgStrIs(op, "*") == 1
+                emit8(0xDE)
+                emit8(0xC9)
+            else
+                if cgStrIs(op, "-") == 1
+                    emit8(0xDE)
+                    emit8(0xE1)
+                else
+                    emit8(0xDE)
+                    emit8(0xF1)
+                end
+            end
+        end
+        emit8(0xD9)
+        emit8(0x1C)
+        emit8(0x24)
+        emit8(0x58)
+        emit8(0x83)
+        emit8(0xC4)
+        emit8(0x04)
+    end
+end
+
+# eax: int -> сырые биты f32
+func x32EmitItof()
+    emit8(0x50)
+    emit8(0xDB)
+    emit8(0x04)
+    emit8(0x24)
+    emit8(0xD9)
+    emit8(0x1C)
+    emit8(0x24)
+    emit8(0x58)
+end
+
+# eax: сырые биты f32 -> int, усечение к нулю (RC=11 только на время store)
+func x32EmitFtoi()
+    emit8(0x50)
+    emit8(0x81)
+    emit8(0xEC)
+    emit32(12)
+    emit8(0xD9)
+    emit8(0x3C)
+    emit8(0x24)
+    emit8(0x0F)
+    emit8(0xB7)
+    emit8(0x0C)
+    emit8(0x24)
+    emit8(0x81)
+    emit8(0xC9)
+    emit32(0x0C00)
+    emit8(0x66)
+    emit8(0x89)
+    emit8(0x4C)
+    emit8(0x24)
+    emit8(0x04)
+    emit8(0xD9)
+    emit8(0x6C)
+    emit8(0x24)
+    emit8(0x04)
+    emit8(0xD9)
+    emit8(0x44)
+    emit8(0x24)
+    emit8(0x0C)
+    emit8(0xDB)
+    emit8(0x5C)
+    emit8(0x24)
+    emit8(0x08)
+    emit8(0x8B)
+    emit8(0x44)
+    emit8(0x24)
+    emit8(0x08)
+    emit8(0xD9)
+    emit8(0x2C)
+    emit8(0x24)
+    emit8(0x81)
+    emit8(0xC4)
+    emit32(16)
+end
+
+# Вычислить `e` «для слота типа t»: t == 0 — без типа (пропуск), иначе
+# неявное int<->float-преобразование по типу слота.
+func cgX32ValueAs(e: int, t: int)
+    if t == 0 || cgTk(t) == TK_VOID
+        cgX32Expr(e)
+        return
+    end
+    var gotFloat: int = cgIsFloatExpr(e)
+    var wantFloat: int = 0
+    if cgTk(t) == TK_FLOAT && cgTIsPtr(t) == 0
+        wantFloat = 1
+    end
+    cgX32Expr(e)
+    if wantFloat != 0
+        if gotFloat == 0
+            x32EmitItof()
+        end
+    else
+        if gotFloat != 0
+            x32EmitFtoi()
+        end
+    end
+end
+
+# ===================== адреса lvalue =====================
+
+# Адрес идентификатора `nm` в eax: глобальный -> абсолютный фикстура,
+# локальный -> lea [ebp+off], функция -> ссылка на неё. Общая ветка для
+# N_IDENT и для N_ADDROF с именем в field0 (парсер: `&x` кладёт имя в
+# field0, а sub-выражение — в field1).
+func cgX32AddrIdent(nm: int)
+    var vi: int = cgVarFind(nm)
+    if vi < 0
+        if cgIsUserFunc(nm) == 1
+            emit8(0xB8)
+            cgPushFuncRef(cgCodeLen, nm)
+            emit32(0)
+            return
+        end
+        cgErrSet("U_var_A")
+        return
+    end
+    if cgViGlobal[vi] != 0
+        emit8(0xB8)
+        cgPushGlobalFix(cgCodeLen, cgGlobalsRVA + cgViOff[vi])
+        emit32(0)
+    else
+        x32LeaEaxBPImpl(cgViOff[vi])
+    end
+    return
+end
+
+# Адрес lvalue в eax: `&x`, `&a[i]`, `&o.f`, `&(*p)`, `&func`.
+func cgX32Addr(e: int) -> int
+    if e == 0
+        emitX8632MovRegImm(0, 0)
+        return 0
+    end
+    var tg: int = cgTag(e)
+    if tg == N_IDENT
+        cgX32AddrIdent(cgF(e, 0))
+        return 0
+    end
+    if tg == N_ADDROF
+        if cgF(e, 1) != 0
+            return cgX32Addr(cgF(e, 1))
+        end
+        # `&x`: имя в field0 (как в C++ AddressOfExpr: name -> IdentExpr)
+        cgX32AddrIdent(cgF(e, 0))
+        return 0
+    end
+    if tg == N_DEREF
+        return cgX32Expr(cgF(e, 0))
+    end
+    if tg == N_MEMBER
+        var rev: [256]int
+        var revBase: int = &rev
+        var rn: int = cgMemberPath(e, revBase)
+        var cur: int = e
+        while cgTag(cur) == N_MEMBER
+            cur = cgF(cur, 0)
+        end
+        var rootT: int = cgExprType(cur)
+        if cgTk(rootT) != TK_STRUCT || cgTStruct(rootT) == 0
+            cgErrSet("x8632: member access on a non-struct expression")
+            return 0
+        end
+        if cgTIsPtr(rootT) != 0
+            cgX32Expr(cur)
+        else
+            cgX32Addr(cur)
+        end
+        x32WalkMemberPath(cgTStruct(rootT), revBase, rn)
+        return 0
+    end
+    if tg == N_ARRAYACC
+        var elemT: int = cgExprType(e)
+        var baseT: int = cgExprType(cgF(e, 0))
+        if cgTIsPtr(baseT) != 0
+            cgX32Expr(cgF(e, 0))
+        else
+            cgX32Addr(cgF(e, 0))
+        end
+        emit8(0x50)
+        cgX32Expr(cgF(e, 1))
+        x32ScaleEax(cgArrayElemStride(elemT))
+        emit8(0x59)
+        emit8(0x01)
+        emit8(0xC8)
+        return 0
+    end
+    return cgX32Expr(e)
+end
+
+# Адрес `name` / `name[index]` / `name.p1.p2...` в eax. name может быть
+# слотом массива/структуры (адрес = слот) или указателем (адрес = значение,
+# чтобы `p[i] = v` писал через p).
+func cgX32LValue(name: int, index: int, ps: int, pl: int)
+    var vi: int = cgVarFind(name)
+    if vi < 0
+        cgErrSet("U_var_B")
+        return
+    end
+    var vt: int = cgViType[vi]
+    if cgTIsPtr(vt) != 0 && cgViArr[vi] <= 0
+        if cgViGlobal[vi] != 0
+            x32LoadGlobalEaxImpl(cgViOff[vi])
+        else
+            x32LoadBPImpl(0, cgViOff[vi])
+        end
+    else
+        if cgViGlobal[vi] != 0
+            emit8(0xB8)
+            cgPushGlobalFix(cgCodeLen, cgGlobalsRVA + cgViOff[vi])
+            emit32(0)
+        else
+            x32LeaEaxBPImpl(cgViOff[vi])
+        end
+    end
+    if index != 0
+        var et: int = cgTyNew()
+        var tw: int = 0
+        while tw < CG_TYPEW
+            poke32(et + tw * 4, peek32(vt + tw * 4))
+            tw = tw + 1
+        end
+        poke32(et + 8, 0)
+        emit8(0x50)
+        cgX32Expr(index)
+        x32ScaleEax(cgArrayElemStride(et))
+        emit8(0x59)
+        emit8(0x01)
+        emit8(0xC8)
+    end
+    if pl > 0
+        var mt: int = cgTyNew()
+        var tw2: int = 0
+        while tw2 < CG_TYPEW
+            poke32(mt + tw2 * 4, peek32(vt + tw2 * 4))
+            tw2 = tw2 + 1
+        end
+        poke32(mt + 8, 0)
+        if cgTk(mt) != TK_STRUCT || cgTStruct(mt) == 0
+            cgErrSet("x8632: member assignment on non-struct")
+            return
+        end
+        # ps — это side-индекс (не указатель); cgMemberPath/x32WalkMemberPath
+        # ждут буфер, где поля лежат от внутреннего к внешнему.
+        var rev: [256]int
+        var revBase: int = &rev
+        var ri: int = 0
+        while ri < pl && ri < 256
+            poke32(revBase + ri * 4, cgSide(ps + (pl - 1 - ri)))
+            ri = ri + 1
+        end
+        x32WalkMemberPath(cgTStruct(mt), revBase, pl)
+    end
+end
+
+# ===================== выражение =====================
+
+func cgX32Expr(e: int) -> int
+    if e == 0
+        emitX8632MovRegImm(0, 0)
+        return 0
+    end
+    var tg: int = cgTag(e)
+    if tg == N_NUMBER
+        emitX8632MovRegImm(0, cgNumVal(e))
+        return 0
+    end
+    if tg == N_FLOAT
+        var lit: int = cgF(e, 0)
+        var v: float = cgParseFloatPtr(cgStrPtr(lit), cgStrLen(lit))
+        if cgF(e, 1) != 0
+            v = 0.0 - v
+        end
+        emitX8632MovRegImm(0, cgF32Bits(v))
+        return 0
+    end
+    if tg == N_IDENT
+        var nm: int = cgF(e, 0)
+        var vi: int = cgVarFind(nm)
+        if vi < 0
+            if cgIsUserFunc(nm) == 1
+                emit8(0xB8)
+                cgPushFuncRef(cgCodeLen, nm)
+                emit32(0)
+                return 0
+            end
+            cgErrSet("U_var_C")
+            return 0
+        end
+        if cgViGlobal[vi] != 0
+            x32LoadGlobalEaxImpl(cgViOff[vi])
+        else
+            x32LoadBPImpl(0, cgViOff[vi])
+        end
+        return 0
+    end
+    if tg == N_STRING
+        var idx: int = cgStringPoolIdx(cgF(e, 0))
+        emit8(0xB8)
+        cgPushStrFix(cgCodeLen, idx)
+        emit32(0)
+        return 0
+    end
+    if tg == N_UNARY
+        var op: int = cgF(e, 0)
+        var operand: int = cgF(e, 1)
+        cgX32Expr(operand)
+        if cgStrIs(op, "-") == 1
+            if cgIsFloatExpr(operand) == 1
+                emit8(0x50)
+                emit8(0xD9)
+                emit8(0x04)
+                emit8(0x24)
+                emit8(0xD9)
+                emit8(0xE0)
+                emit8(0xD9)
+                emit8(0x1C)
+                emit8(0x24)
+                emit8(0x58)
+            else
+                emit8(0xF7)
+                emit8(0xD8)
+            end
+        else
+            if cgStrIs(op, "~") == 1
+                emit8(0xF7)
+                emit8(0xD0)
+            else
+                if cgStrIs(op, "!") == 1
+                    emit8(0x85)
+                    emit8(0xC0)
+                    emit8(0x0F)
+                    emit8(0x94)
+                    emit8(0xC0)
+                    emit8(0x0F)
+                    emit8(0xB6)
+                    emit8(0xC0)
+                end
+            end
+        end
+        return 0
+    end
+    if tg == N_BINARY
+        var op2: int = cgF(e, 2)
+        var left: int = cgF(e, 0)
+        var right: int = cgF(e, 1)
+        if cgIsFloatExpr(left) == 1 || cgIsFloatExpr(right) == 1
+            var lfb: int = cgX32FloatBits(left)
+            var rfb: int = cgX32FloatBits(right)
+            cgX32FloatBinary(op2, lfb, rfb)
+            return 0
+        end
+        cgX32Expr(left)
+        emit8(0x50)
+        # Типизованная pointer-арифметика: `p + k` масштабирует k на размер
+        # pointee (только когда k не указатель — `p - q` остаётся разностью).
+        var lt: int = cgExprType(left)
+        var rt: int = cgExprType(right)
+        var ptrScale: int = 0
+        var ptrStride: int = 1
+        if cgTIsPtr(lt) != 0 && cgTIsPtr(rt) == 0
+            if cgStrIs(op2, "+") == 1 || cgStrIs(op2, "-") == 1
+                ptrScale = 1
+            end
+        end
+        if ptrScale != 0
+            var et2: int = cgTyNew()
+            var tw: int = 0
+            while tw < CG_TYPEW
+                poke32(et2 + tw * 4, peek32(lt + tw * 4))
+                tw = tw + 1
+            end
+            poke32(et2 + 8, 0)
+            ptrStride = cgArrayElemStride(et2)
+        end
+        cgX32Expr(right)
+        if ptrScale != 0
+            x32ScaleEax(ptrStride)
+        end
+        emit8(0x5B)
+        if cgStrIs(op2, "+") == 1
+            emit8(0x01)
+            emit8(0xD8)
+        else
+            if cgStrIs(op2, "-") == 1
+                emit8(0x89)
+                emit8(0xD9)
+                emit8(0x29)
+                emit8(0xC1)
+                emit8(0x89)
+                emit8(0xC8)
+            else
+                if cgStrIs(op2, "*") == 1
+                    emit8(0x0F)
+                    emit8(0xAF)
+                    emit8(0xC3)
+                else
+                    if cgStrIs(op2, "/") == 1
+                        emit8(0x89)
+                        emit8(0xC1)
+                        emit8(0x89)
+                        emit8(0xD8)
+                        emit8(0x99)
+                        emit8(0xF7)
+                        emit8(0xF9)
+                    else
+                        if cgStrIs(op2, "%") == 1
+                            emit8(0x89)
+                            emit8(0xC1)
+                            emit8(0x89)
+                            emit8(0xD8)
+                            emit8(0x99)
+                            emit8(0xF7)
+                            emit8(0xF9)
+                            emit8(0x89)
+                            emit8(0xD0)
+                        else
+                            if cgStrIs(op2, "&") == 1
+                                emit8(0x21)
+                                emit8(0xD8)
+                            else
+                                if cgStrIs(op2, "|") == 1
+                                    emit8(0x09)
+                                    emit8(0xD8)
+                                else
+                                    if cgStrIs(op2, "^") == 1
+                                        emit8(0x31)
+                                        emit8(0xD8)
+                                    else
+                                        if cgStrIs(op2, "<<") == 1
+                                            emit8(0x89)
+                                            emit8(0xC1)
+                                            emit8(0x89)
+                                            emit8(0xD8)
+                                            emit8(0xD3)
+                                            emit8(0xE0)
+                                        else
+                                            if cgStrIs(op2, ">>") == 1
+                                                emit8(0x89)
+                                                emit8(0xC1)
+                                                emit8(0x89)
+                                                emit8(0xD8)
+                                                emit8(0xD3)
+                                                emit8(0xF8)
+                                            else
+                                                if cgStrIs(op2, "==") == 1
+                                                    emit8(0x39)
+                                                    emit8(0xD8)
+                                                    emit8(0x0F)
+                                                    emit8(0x94)
+                                                    emit8(0xC0)
+                                                    emit8(0x0F)
+                                                    emit8(0xB6)
+                                                    emit8(0xC0)
+                                                else
+                                                    if cgStrIs(op2, "!=") == 1
+                                                        emit8(0x39)
+                                                        emit8(0xD8)
+                                                        emit8(0x0F)
+                                                        emit8(0x95)
+                                                        emit8(0xC0)
+                                                        emit8(0x0F)
+                                                        emit8(0xB6)
+                                                        emit8(0xC0)
+                                                    else
+                                                        # Отношения сравнивают
+                                                        # LEFT(ebx) с RIGHT(eax),
+                                                        # поэтому cmp ebx,eax.
+                                                        if cgStrIs(op2, "<") == 1
+                                                            emit8(0x39)
+                                                            emit8(0xC3)
+                                                            emit8(0x0F)
+                                                            emit8(0x9C)
+                                                            emit8(0xC0)
+                                                            emit8(0x0F)
+                                                            emit8(0xB6)
+                                                            emit8(0xC0)
+                                                        else
+                                                            if cgStrIs(op2, ">") == 1
+                                                                emit8(0x39)
+                                                                emit8(0xC3)
+                                                                emit8(0x0F)
+                                                                emit8(0x9F)
+                                                                emit8(0xC0)
+                                                                emit8(0x0F)
+                                                                emit8(0xB6)
+                                                                emit8(0xC0)
+                                                            else
+                                                                if cgStrIs(op2, "<=") == 1
+                                                                    emit8(0x39)
+                                                                    emit8(0xC3)
+                                                                    emit8(0x0F)
+                                                                    emit8(0x9E)
+                                                                    emit8(0xC0)
+                                                                    emit8(0x0F)
+                                                                    emit8(0xB6)
+                                                                    emit8(0xC0)
+                                                                else
+                                                                    if cgStrIs(op2, ">=") == 1
+                                                                        emit8(0x39)
+                                                                        emit8(0xC3)
+                                                                        emit8(0x0F)
+                                                                        emit8(0x9D)
+                                                                        emit8(0xC0)
+                                                                        emit8(0x0F)
+                                                                        emit8(0xB6)
+                                                                        emit8(0xC0)
+                                                                    else
+                                                                        if cgStrIs(op2, "&&") == 1 || cgStrIs(op2, "||") == 1
+                                                                            emit8(0x85)
+                                                                            emit8(0xC0)
+                                                                            emit8(0x0F)
+                                                                            emit8(0x95)
+                                                                            emit8(0xC0)
+                                                                            emit8(0x0F)
+                                                                            emit8(0xB6)
+                                                                            emit8(0xC0)
+                                                                            emit8(0x85)
+                                                                            emit8(0xDB)
+                                                                            emit8(0x0F)
+                                                                            emit8(0x95)
+                                                                            emit8(0xC3)
+                                                                            emit8(0x0F)
+                                                                            emit8(0xB6)
+                                                                            emit8(0xDB)
+                                                                            if cgStrIs(op2, "&&") == 1
+                                                                                emit8(0x21)
+                                                                            else
+                                                                                emit8(0x09)
+                                                                            end
+                                                                            emit8(0xD8)
+                                                                        else
+                                                                            cgErrSet("x8632: unsupported operator")
+                                                                        end
+                                                                    end
+                                                                end
+                                                            end
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        return 0
+    end
+    if tg == N_CALL
+        cgX32Call(e)
+        return 0
+    end
+    if tg == N_DEREF
+        cgX32Expr(cgF(e, 0))
+        emit8(0x8B)
+        emit8(0x00)
+        return 0
+    end
+    if tg == N_ADDROF
+        return cgX32Addr(e)
+    end
+    if tg == N_ARRAYACC
+        cgX32Addr(e)
+        emit8(0x8B)
+        emit8(0x00)
+        return 0
+    end
+    if tg == N_MEMBER
+        cgX32Addr(e)
+        emit8(0x8B)
+        emit8(0x00)
+        return 0
+    end
+    cgErrSet("x8632: unsupported expression")
+    return 0
+end
+
+# биты f32 выражения `e` в eax (int -> itof, float -> как есть)
+func cgX32FloatBits(e: int) -> int
+    cgX32Expr(e)
+    if cgIsFloatExpr(e) == 0
+        x32EmitItof()
+    end
+    return 0
+end
+
+# ===================== стейтмент =====================
+
+func cgX32Stmt(s: int)
+    if s == 0
+        return
+    end
+    var st: int = cgTag(s)
+    if st == N_ASM
+        var asmWs: int = cgF(s, 0)
+        if asmWs == 0
+            asmWs = cgWordSize
+        end
+        var asmStart: int = cgF(s, 1)
+        var asmLen: int = cgF(s, 2)
+        var asmI: int = 0
+        while asmI + 4 <= asmLen
+            var asmB: int = asmStart + asmI
+            cgEmitAsmInstr(cgSide(asmB), cgSide(asmB + 1), cgSide(asmB + 2), cgSide(asmB + 3), asmWs)
+            asmI = asmI + 4
+        end
+        return
+    end
+    if st == N_RETURN
+        if cgF(s, 0) != 0
+            cgX32ValueAs(cgF(s, 0), cgCurFuncRetType)
+        end
+        emitJmp(cgFuncEndLabel)
+        return
+    end
+    if st == N_VARDECL
+        if cgF(s, 7) != 0
+            cgX32ValueAs(cgF(s, 7), cgFAddr(s, 1))
+            var vi: int = cgVarFind(cgF(s, 0))
+            if vi >= 0
+                if cgViGlobal[vi] != 0
+                    x32StoreGlobalEaxImpl(cgViOff[vi])
+                else
+                    x32StoreBPEaxImpl(cgViOff[vi])
+                end
+            end
+        end
+        return
+    end
+    if st == N_ASSIGN
+        var asName: int = cgF(s, 0)
+        var asVi: int = cgVarFind(asName)
+        var asIdx: int = cgF(s, 3)
+        var asPs: int = cgF(s, 1)
+        var asPl: int = cgF(s, 2)
+        if asVi >= 0 && cgViConst[asVi] != 0
+            cgErrSet("cannot assign to const variable")
+            return
+        end
+        if asIdx == 0 && asPl == 0
+            var vt: int = 0
+            if asVi >= 0
+                vt = cgViType[asVi]
+            end
+            cgX32ValueAs(cgF(s, 4), vt)
+            if asVi >= 0
+                if cgViGlobal[asVi] != 0
+                    x32StoreGlobalEaxImpl(cgViOff[asVi])
+                else
+                    x32StoreBPEaxImpl(cgViOff[asVi])
+                end
+                return
+            end
+            cgErrSet("U_var_D")
+            return
+        end
+        # arr[idx] = value / o.f = value (и через указатель-корень)
+        var slotT: int = 0
+        if asVi >= 0
+            var ok: int = 1
+            if asPl > 0
+                var mt: int = cgTyNew()
+                var tw: int = 0
+                while tw < CG_TYPEW
+                    poke32(mt + tw * 4, peek32(cgViType[asVi] + tw * 4))
+                    tw = tw + 1
+                end
+                poke32(mt + 8, 0)
+                var curS: int = cgTStruct(mt)
+                var j: int = 0
+                while j < asPl
+                    var si: int = cgSlFind(curS)
+                    if si < 0
+                        ok = 0
+                        break
+                    end
+                    var fr: int = cgSlField(si, cgSide(asPs + (asPl - 1 - j) * 4))
+                    if fr < 0
+                        ok = 0
+                        break
+                    end
+                    slotT = cgSlFType[fr]
+                    curS = cgTStruct(slotT)
+                    j = j + 1
+                end
+            else
+                slotT = cgTyNew()
+                var tw2: int = 0
+                while tw2 < CG_TYPEW
+                    poke32(slotT + tw2 * 4, peek32(cgViType[asVi] + tw2 * 4))
+                    tw2 = tw2 + 1
+                end
+                poke32(slotT + 8, 0)
+            end
+            if ok == 0
+                slotT = 0
+            end
+        end
+        cgX32ValueAs(cgF(s, 4), slotT)
+        emit8(0x50)
+        cgX32LValue(asName, asIdx, asPs, asPl)
+        emit8(0x5A)
+        emit8(0x89)
+        emit8(0x10)
+        return
+    end
+    if st == N_PTRASSIGN
+        var pp: int = cgF(s, 0)
+        var pval: int = cgF(s, 1)
+        var pt: int = cgExprType(pp)
+        var slotT2: int = 0
+        if cgTIsPtr(pt) != 0
+            slotT2 = cgTyNew()
+            var tw3: int = 0
+            while tw3 < CG_TYPEW
+                poke32(slotT2 + tw3 * 4, peek32(pt + tw3 * 4))
+                tw3 = tw3 + 1
+            end
+            poke32(slotT2 + 8, 0)
+        end
+        cgX32ValueAs(pval, slotT2)
+        emit8(0x50)
+        cgX32Expr(pp)
+        emit8(0x5A)
+        emit8(0x89)
+        emit8(0x10)
+        return
+    end
+    if st == N_EXPRSTMT
+        cgX32Expr(cgF(s, 0))
+        return
+    end
+    if st == N_IF
+        cgX32ValueAs(cgF(s, 0), &cgTyIntT)
+        emit8(0x85)
+        emit8(0xC0)
+        var elseL: int = newLabel()
+        var endL: int = newLabel()
+        emitJccLit("==", elseL)
+        cgX32Block(cgF(s, 1), cgF(s, 2))
+        emitJmp(endL)
+        emitLabel(elseL)
+        cgX32Block(cgF(s, 3), cgF(s, 4))
+        emitLabel(endL)
+        return
+    end
+    if st == N_WHILE
+        var top: int = newLabel()
+        var endw: int = newLabel()
+        emitLabel(top)
+        cgX32ValueAs(cgF(s, 0), &cgTyIntT)
+        emit8(0x85)
+        emit8(0xC0)
+        emitJccLit("==", endw)
+        x32BreakPush(endw)
+        x32ContPush(top)
+        cgX32Block(cgF(s, 1), cgF(s, 2))
+        x32BreakPop()
+        x32ContPop()
+        emitJmp(top)
+        emitLabel(endw)
+        return
+    end
+    if st == N_LOOP
+        var top2: int = newLabel()
+        var end2: int = newLabel()
+        emitLabel(top2)
+        x32BreakPush(end2)
+        x32ContPush(top2)
+        cgX32Block(cgF(s, 0), cgF(s, 1))
+        x32BreakPop()
+        x32ContPop()
+        emitJmp(top2)
+        emitLabel(end2)
+        return
+    end
+    if st == N_BREAK
+        if x32BreakN > 0
+            emitJmp(x32BreakStack[x32BreakN - 1])
+        else
+            emitJmp(cgFuncEndLabel)
+        end
+        return
+    end
+    if st == N_CONTINUE
+        if x32ContN > 0
+            emitJmp(x32ContStack[x32ContN - 1])
+        else
+            emitJmp(cgFuncEndLabel)
+        end
+        return
+    end
+    if st == N_FOR
+        # `for var = start, end[, step]`: end — ГРАНИЦА, а не булево условие.
+        # Счётчик инкрементируется после тела; continue идёт на инкремент
+        # (иначе счётчик не менялся бы и цикл зависал).
+        var foVi: int = cgVarFind(cgF(s, 0))
+        if foVi < 0
+            cgErrSet("x8632: unknown for-loop variable")
+            return
+        end
+        if cgF(s, 1) != 0
+            cgX32ValueAs(cgF(s, 1), &cgTyIntT)
+        else
+            emitX8632MovRegImm(0, 0)
+        end
+        if cgViGlobal[foVi] != 0
+            x32StoreGlobalEaxImpl(cgViOff[foVi])
+        else
+            x32StoreBPEaxImpl(cgViOff[foVi])
+        end
+        var foTop: int = newLabel()
+        var foCont: int = newLabel()
+        var foEnd: int = newLabel()
+        emitLabel(foTop)
+        # cmp var, end; countup: exit when var >= end, countdown: var <= end
+        if cgViGlobal[foVi] != 0
+            x32LoadGlobalEaxImpl(cgViOff[foVi])
+        else
+            x32LoadBPImpl(0, cgViOff[foVi])
+        end
+        emit8(0x50)
+        cgX32ValueAs(cgF(s, 2), &cgTyIntT)
+        emit8(0x5B)
+        emit8(0x39)
+        emit8(0xC3)
+        if x32ForStepIsNeg(cgF(s, 3)) != 0
+            emitJccLit("<=", foEnd)
+        else
+            emitJccLit(">=", foEnd)
+        end
+        x32BreakPush(foEnd)
+        x32ContPush(foCont)
+        cgX32Block(cgF(s, 4), cgF(s, 5))
+        x32BreakPop()
+        x32ContPop()
+        emitLabel(foCont)
+        # var += step (default 1)
+        if cgF(s, 3) != 0
+            cgX32Expr(cgF(s, 3))
+        else
+            emitX8632MovRegImm(0, 1)
+        end
+        emit8(0x50)
+        if cgViGlobal[foVi] != 0
+            x32LoadGlobalEaxImpl(cgViOff[foVi])
+        else
+            x32LoadBPImpl(0, cgViOff[foVi])
+        end
+        emit8(0x5B)
+        emit8(0x01)
+        emit8(0xD8)
+        if cgViGlobal[foVi] != 0
+            x32StoreGlobalEaxImpl(cgViOff[foVi])
+        else
+            x32StoreBPEaxImpl(cgViOff[foVi])
+        end
+        emitJmp(foTop)
+        emitLabel(foEnd)
+        return
+    end
+    if st == N_SWITCH
+        cgX32Expr(cgF(s, 0))
+        var swEnd: int = newLabel()
+        var swCs: int = cgF(s, 1)
+        var swCl: int = cgF(s, 2)
+        var swI: int = 0
+        while swI + 2 < swCl
+            var swCond: int = cgSide(swCs + swI)
+            if swCond != 0
+                emit8(0x50)
+                cgX32Expr(swCond)
+                emit8(0x5B)
+                emit8(0x39)
+                emit8(0xC3)
+                var nextL: int = newLabel()
+                emit8(0x0F)
+                emit8(0x85)
+                cgFixPush(cgCodeLen, nextL)
+                emit32(0)
+                x32BreakPush(swEnd)
+                cgX32Block(cgSide(swCs + swI + 1), cgSide(swCs + swI + 2))
+                x32BreakPop()
+                emitJmp(swEnd)
+                emitLabel(nextL)
+            else
+                x32BreakPush(swEnd)
+                cgX32Block(cgSide(swCs + swI + 1), cgSide(swCs + swI + 2))
+                x32BreakPop()
+                emitJmp(swEnd)
+            end
+            swI = swI + 3
+        end
+        emitLabel(swEnd)
+        return
+    end
+    cgErrSet("x8632: unsupported statement")
+end
+
+# блок = боковой список стейтментов
+func cgX32Block(start: int, len: int)
+    var i: int = 0
+    while i < len
+        cgX32Stmt(cgSide(start + i))
+        i = i + 1
+    end
+end
+
+# ===================== вызов =====================
+
+func cgX32Call(c: int)
+    if cgX32Builtin(c) == 1
+        return
+    end
+    var name: int = cgF(c, 0)
+    var argc: int = cgCallArgc(c)
+
+    # Косвенный вызов через function pointer: kind 1 — именованная переменная,
+    # kind 2 — member-выражение-получатель (`h.cb(41)`). cdecl: аргументы уже
+    # положены RTL, затем цель в eax и `call eax`.
+    var calleeKind: int = cgCallCalleeKind(c)
+    if calleeKind != 0
+        var i: int = argc - 1
+        while i >= 0
+            cgX32ValueAs(cgCallArg(c, i), 0)
+            emit8(0x50)
+            i = i - 1
+        end
+        if calleeKind == 1
+            var cvi: int = cgVarFind(cgCalleeVar)
+            if cvi < 0
+                cgErrSet("U_var_E")
+                return
+            end
+            if cgViGlobal[cvi] != 0
+                x32LoadGlobalEaxImpl(cgViOff[cvi])
+            else
+                x32LoadBPImpl(0, cgViOff[cvi])
+            end
+        else
+            cgX32Expr(cgF(c, 1))
+        end
+        emit8(0xFF)
+        emit8(0xD0)
+        if argc > 0
+            var nb: int = argc * 4
+            if nb <= 127
+                emit8(0x83)
+                emit8(0xC4)
+                emit8(nb)
+            else
+                emit8(0x81)
+                emit8(0xC4)
+                emit32(nb)
+            end
+        end
+        return
+    end
+
+    if cgIsUserFunc(name) == 0
+        cgErrSet("call to undefined function")
+        return
+    end
+    var callee: int = x32FuncByName(name)
+
+    var ai: int = argc - 1
+    while ai >= 0
+        cgX32ValueAs(cgCallArg(c, ai), x32ParamType(callee, ai))
+        emit8(0x50)
+        ai = ai - 1
+    end
+    emit8(0xE8)
+    cgPushCallFix(cgCodeLen, name)
+    emit32(0)
+    if argc > 0
+        var nb2: int = argc * 4
+        if nb2 <= 127
+            emit8(0x83)
+            emit8(0xC4)
+            emit8(nb2)
+        else
+            emit8(0x81)
+            emit8(0xC4)
+            emit32(nb2)
+        end
+    end
+end
+
+# ---- 32-bit bump/free-list heap (payload pointers via flat-image stubs) ----
+
+func cgX32HeapAlloc()
+    emit8(0x83)
+    emit8(0xC0)
+    emit8(0x07)
+    emit8(0x25)
+    emit32(0xFFFFFFF8)
+    emit8(0x83)
+    emit8(0xC0)
+    emit8(0x08)
+    emit8(0x89)
+    emit8(0xC1)
+    emit8(0x8B)
+    emit8(0x15)
+    cgPushHeapFix(cgCodeLen, cgHeapFreeHeadRVA)
+    emit32(0)
+    emit8(0x85)
+    emit8(0xD2)
+    var x32HaBump: int = newLabel()
+    var x32HaDone: int = newLabel()
+    var x32HaFail: int = newLabel()
+    emitJccRaw(0x84, x32HaBump)
+    emit8(0x8B)
+    emit8(0x42)
+    emit8(0x04)
+    emit8(0x39)
+    emit8(0xC8)
+    emitJccRaw(0x82, x32HaBump)
+    emit8(0x8B)
+    emit8(0x02)
+    emit8(0xA3)
+    cgPushHeapFix(cgCodeLen, cgHeapFreeHeadRVA)
+    emit32(0)
+    emit8(0x8D)
+    emit8(0x42)
+    emit8(0x08)
+    emitJmp(x32HaDone)
+    emitLabel(x32HaBump)
+    emit8(0x8B)
+    emit8(0x15)
+    cgPushHeapFix(cgCodeLen, cgHeapOffsetRVA)
+    emit32(0)
+    emit8(0x89)
+    emit8(0xD0)
+    emit8(0x01)
+    emit8(0xC8)
+    emit8(0x3D)
+    emit32(0x10000)
+    emitJccRaw(0x87, x32HaFail)
+    emit8(0xA3)
+    cgPushHeapFix(cgCodeLen, cgHeapOffsetRVA)
+    emit32(0)
+    emit8(0xBE)
+    cgPushHeapFix(cgCodeLen, cgHeapAreaRVA)
+    emit32(0)
+    emit8(0x89)
+    emit8(0x4C)
+    emit8(0x16)
+    emit8(0x04)
+    emit8(0x8D)
+    emit8(0x44)
+    emit8(0x16)
+    emit8(0x08)
+    emitJmp(x32HaDone)
+    emitLabel(x32HaFail)
+    emit8(0x31)
+    emit8(0xC0)
+    emitLabel(x32HaDone)
+end
+
+func cgX32HeapFree()
+    emit8(0x85)
+    emit8(0xC0)
+    var x32HfDone: int = newLabel()
+    emitJccRaw(0x84, x32HfDone)
+    emit8(0x83)
+    emit8(0xE8)
+    emit8(0x08)
+    emit8(0x8B)
+    emit8(0x15)
+    cgPushHeapFix(cgCodeLen, cgHeapFreeHeadRVA)
+    emit32(0)
+    emit8(0x89)
+    emit8(0x10)
+    emit8(0xA3)
+    cgPushHeapFix(cgCodeLen, cgHeapFreeHeadRVA)
+    emit32(0)
+    emitLabel(x32HfDone)
+    emit8(0x31)
+    emit8(0xC0)
+end
+
+# ===================== inline-билтины =====================
+
+# 1 = вызов обработан инлайнов (без rel32), 0 = обычный пользовательский вызов.
+func cgX32Builtin(c: int) -> int
+    var n: int = cgF(c, 0)
+    var argc: int = cgCallArgc(c)
+
+    if cgStrIs(n, "hlt") == 1
+        emit8(0xF4)
+        return 1
+    end
+    if cgStrIs(n, "cli") == 1
+        emit8(0xFA)
+        return 1
+    end
+    if cgStrIs(n, "sti") == 1
+        emit8(0xFB)
+        return 1
+    end
+    if cgStrIs(n, "halt") == 1
+        emit8(0xF4)
+        var l: int = newLabel()
+        emitLabel(l)
+        emit8(0xEB)
+        emit8(0xFE)
+        return 1
+    end
+    if cgStrIs(n, "int") == 1 && argc == 1
+        var arg0: int = cgCallArg(c, 0)
+        if cgTag(arg0) == N_NUMBER
+            emit8(0xCD)
+            emit8(cgNumVal(arg0) & 0xFF)
+        end
+        return 1
+    end
+
+    # ---- port I/O ----
+    if cgStrIs(n, "inb") == 1 && argc == 1
+        cgX32Expr(cgCallArg(c, 0))
+        emit8(0x89)
+        emit8(0xC2)
+        emit8(0xEC)
+        emit8(0x0F)
+        emit8(0xB6)
+        emit8(0xC0)
+        return 1
+    end
+    if cgStrIs(n, "inw") == 1 && argc == 1
+        cgX32Expr(cgCallArg(c, 0))
+        emit8(0x89)
+        emit8(0xC2)
+        emit8(0x66)
+        emit8(0xED)
+        emit8(0x0F)
+        emit8(0xB7)
+        emit8(0xC0)
+        return 1
+    end
+    if cgStrIs(n, "ind") == 1 && argc == 1
+        cgX32Expr(cgCallArg(c, 0))
+        emit8(0x89)
+        emit8(0xC2)
+        emit8(0xED)
+        return 1
+    end
+    if cgStrIs(n, "outb") == 1 && argc == 2
+        cgX32Expr(cgCallArg(c, 0))
+        emit8(0x50)
+        cgX32Expr(cgCallArg(c, 1))
+        emit8(0x50)
+        emit8(0x58)
+        emit8(0x5A)
+        emit8(0xEE)
+        return 1
+    end
+    if cgStrIs(n, "outw") == 1 && argc == 2
+        cgX32Expr(cgCallArg(c, 0))
+        emit8(0x50)
+        cgX32Expr(cgCallArg(c, 1))
+        emit8(0x50)
+        emit8(0x58)
+        emit8(0x5A)
+        emit8(0x66)
+        emit8(0xEF)
+        return 1
+    end
+    if cgStrIs(n, "outd") == 1 && argc == 2
+        cgX32Expr(cgCallArg(c, 0))
+        emit8(0x50)
+        cgX32Expr(cgCallArg(c, 1))
+        emit8(0x50)
+        emit8(0x58)
+        emit8(0x5A)
+        emit8(0xEF)
+        return 1
+    end
+
+    # ---- сырая память ----
+    if cgStrIs(n, "peek32") == 1 && argc == 1
+        cgX32Expr(cgCallArg(c, 0))
+        emit8(0x8B)
+        emit8(0x00)
+        return 1
+    end
+    if cgStrIs(n, "peek16") == 1 && argc == 1
+        cgX32Expr(cgCallArg(c, 0))
+        emit8(0x0F)
+        emit8(0xB7)
+        emit8(0x00)
+        return 1
+    end
+    if cgStrIs(n, "peek8") == 1 && argc == 1
+        cgX32Expr(cgCallArg(c, 0))
+        emit8(0x0F)
+        emit8(0xB6)
+        emit8(0x00)
+        return 1
+    end
+    if cgStrIs(n, "poke32") == 1 && argc == 2
+        cgX32Expr(cgCallArg(c, 0))
+        emit8(0x50)
+        cgX32Expr(cgCallArg(c, 1))
+        emit8(0x5A)
+        emit8(0x89)
+        emit8(0x02)
+        return 1
+    end
+    if cgStrIs(n, "poke16") == 1 && argc == 2
+        cgX32Expr(cgCallArg(c, 0))
+        emit8(0x50)
+        cgX32Expr(cgCallArg(c, 1))
+        emit8(0x5A)
+        emit8(0x66)
+        emit8(0x89)
+        emit8(0x02)
+        return 1
+    end
+    if cgStrIs(n, "poke8") == 1 && argc == 2
+        cgX32Expr(cgCallArg(c, 0))
+        emit8(0x50)
+        cgX32Expr(cgCallArg(c, 1))
+        emit8(0x5A)
+        emit8(0x88)
+        emit8(0x02)
+        return 1
+    end
+
+    # ---- descriptor tables ----
+    if cgStrIs(n, "lidt") == 1 && argc == 1
+        cgX32Expr(cgCallArg(c, 0))
+        emit8(0x0F)
+        emit8(0x01)
+        emit8(0x18)
+        return 1
+    end
+    if cgStrIs(n, "lgdt") == 1 && argc == 1
+        cgX32Expr(cgCallArg(c, 0))
+        emit8(0x0F)
+        emit8(0x01)
+        emit8(0x10)
+        return 1
+    end
+    if cgStrIs(n, "ltr") == 1 && argc == 1
+        cgX32Expr(cgCallArg(c, 0))
+        emit8(0x0F)
+        emit8(0x00)
+        emit8(0xD8)
+        return 1
+    end
+
+    # ---- VGA text mode ----
+    if cgStrIs(n, "vga_clear") == 1
+        emit8(0xBF)
+        emit32(0xB8000)
+        emit8(0x66)
+        emit8(0xB8)
+        emit8(0x20)
+        emit8(0x07)
+        emit8(0xB9)
+        emit32(2000)
+        emit8(0x66)
+        emit8(0xF3)
+        emit8(0xAB)
+        emit8(0xC7)
+        emit8(0x04)
+        emit8(0x25)
+        emit32(0x7E00)
+        emit32(0)
+        return 1
+    end
+    if cgStrIs(n, "vga_putc") == 1 && argc == 2
+        x32ProgramPrints = 1
+        cgX32Expr(cgCallArg(c, 0))
+        emit8(0x50)
+        cgX32Expr(cgCallArg(c, 1))
+        emit8(0x50)
+        emit8(0x5B)
+        emit8(0x58)
+        emit8(0x8A)
+        emit8(0xE3)
+        x32TeleNeeded = 1
+        emit8(0xE8)
+        if x32TeleCallN < 4096
+            x32TeleCallPos[x32TeleCallN] = cgCodeLen
+            x32TeleCallN = x32TeleCallN + 1
+        end
+        emit32(0)
+        return 1
+    end
+    if cgStrIs(n, "vga_print") == 1 && argc == 1
+        x32ProgramPrints = 1
+        cgX32Expr(cgCallArg(c, 0))
+        emit8(0x89)
+        emit8(0xC6)
+        var vloop: int = newLabel()
+        var vdone: int = newLabel()
+        emitLabel(vloop)
+        emit8(0x0F)
+        emit8(0xB6)
+        emit8(0x06)
+        emit8(0x85)
+        emit8(0xC0)
+        emitJccLit("==", vdone)
+        emit8(0x46)
+        x32Tele()
+        emitJmp(vloop)
+        emitLabel(vdone)
+        emit8(0xA1)
+        emit32(0x7E00)
+        return 1
+    end
+
+    # ---- firmware framebuffer (инфо-блок по адресу 0x8000) ----
+    if cgStrIs(n, "fb_clear") == 1 && argc == 1
+        cgX32Expr(cgCallArg(c, 0))
+        emit8(0x50)
+        emit8(0x8B)
+        emit8(0x3C)
+        emit8(0x25)
+        emit32(0x8000)
+        emit8(0x8B)
+        emit8(0x0C)
+        emit8(0x25)
+        emit32(0x800C)
+        emit8(0x0F)
+        emit8(0xAF)
+        emit8(0x0C)
+        emit8(0x25)
+        emit32(0x8010)
+        emit8(0x58)
+        emit8(0xF3)
+        emit8(0xAB)
+        return 1
+    end
+    if cgStrIs(n, "fb_pixel") == 1 && argc == 3
+        cgX32Expr(cgCallArg(c, 0))
+        emit8(0x50)
+        cgX32Expr(cgCallArg(c, 1))
+        emit8(0x50)
+        cgX32Expr(cgCallArg(c, 2))
+        emit8(0x50)
+        emit8(0x58)
+        emit8(0x5A)
+        emit8(0x5B)
+        emit8(0x8B)
+        emit8(0x3C)
+        emit8(0x25)
+        emit32(0x8000)
+        emit8(0x8B)
+        emit8(0x34)
+        emit8(0x25)
+        emit32(0x8008)
+        emit8(0x0F)
+        emit8(0xAF)
+        emit8(0xF2)
+        emit8(0x01)
+        emit8(0xF7)
+        emit8(0x8D)
+        emit8(0x3C)
+        emit8(0x9F)
+        emit8(0x89)
+        emit8(0x07)
+        return 1
+    end
+    if cgStrIs(n, "fb_width") == 1 && argc == 0
+        emit8(0x8B)
+        emit8(0x04)
+        emit8(0x25)
+        emit32(0x800C)
+        return 1
+    end
+    if cgStrIs(n, "fb_height") == 1 && argc == 0
+        emit8(0x8B)
+        emit8(0x04)
+        emit8(0x25)
+        emit32(0x8010)
+        return 1
+    end
+    if cgStrIs(n, "fb_pitch") == 1 && argc == 0
+        emit8(0x8B)
+        emit8(0x04)
+        emit8(0x25)
+        emit32(0x8008)
+        return 1
+    end
+    if cgStrIs(n, "fb_bpp") == 1 && argc == 0
+        emit8(0x8B)
+        emit8(0x04)
+        emit8(0x25)
+        emit32(0x8014)
+        return 1
+    end
+    if cgStrIs(n, "fb_addr") == 1 && argc == 0
+        emit8(0x8B)
+        emit8(0x04)
+        emit8(0x25)
+        emit32(0x8000)
+        return 1
+    end
+
+    # ---- клавиатура / видео BIOS ----
+    if cgStrIs(n, "bios_check_key") == 1
+        emit8(0xB4)
+        emit8(0x01)
+        emit8(0xCD)
+        emit8(0x16)
+        emit8(0x0F)
+        emit8(0x95)
+        emit8(0xC0)
+        emit8(0x0F)
+        emit8(0xB6)
+        emit8(0xC0)
+        return 1
+    end
+    if cgStrIs(n, "bios_get_char") == 1
+        emit8(0xB4)
+        emit8(0x00)
+        emit8(0xCD)
+        emit8(0x16)
+        emit8(0x0F)
+        emit8(0xB6)
+        emit8(0xC0)
+        return 1
+    end
+    if cgStrIs(n, "bios_set_cursor") == 1 && argc == 2
+        cgX32Expr(cgCallArg(c, 0))
+        emit8(0x50)
+        cgX32Expr(cgCallArg(c, 1))
+        emit8(0x50)
+        emit8(0x5B)
+        emit8(0x58)
+        emit8(0xB7)
+        emit8(0x00)
+        emit8(0x88)
+        emit8(0xC2)
+        emit8(0x88)
+        emit8(0xDE)
+        emit8(0xB4)
+        emit8(0x02)
+        emit8(0xCD)
+        emit8(0x10)
+        return 1
+    end
+    if cgStrIs(n, "bios_scroll") == 1 && argc == 1
+        cgX32Expr(cgCallArg(c, 0))
+        emit8(0xB4)
+        emit8(0x06)
+        emit8(0xB7)
+        emit8(0x07)
+        emit8(0xB5)
+        emit8(0x00)
+        emit8(0xB1)
+        emit8(0x00)
+        emit8(0xB6)
+        emit8(24)
+        emit8(0xB2)
+        emit8(79)
+        emit8(0xCD)
+        emit8(0x10)
+        return 1
+    end
+    if cgStrIs(n, "bios_video_mode") == 1 && argc == 1
+        cgX32Expr(cgCallArg(c, 0))
+        emit8(0xB4)
+        emit8(0x00)
+        emit8(0xCD)
+        emit8(0x10)
+        return 1
+    end
+    if cgStrIs(n, "bios_video_int") == 1 && argc == 1
+        cgX32Expr(cgCallArg(c, 0))
+        emit8(0x8A)
+        emit8(0xE0)
+        emit8(0xCD)
+        emit8(0x10)
+        return 1
+    end
+
+    # ---- расширения .z: E820-карта памяти и чтение диска (были только в
+    # 64-битном BIOS-бэкенде codegen_bios.cpp:126/165) ----
+    if cgStrIs(n, "bios_memory_map") == 1 && argc == 0
+        emit8(0x83)
+        emit8(0xEC)
+        emit8(8)
+        emit8(0xC7)
+        emit8(0x04)
+        emit8(0x24)
+        emit32(0x7E10)
+        emit8(0x31)
+        emit8(0xDB)
+        emit8(0x31)
+        emit8(0xF6)
+        emit8(0xBA)
+        emit32(0x534D4150)
+        var mmLoop: int = newLabel()
+        var mmDone: int = newLabel()
+        emitLabel(mmLoop)
+        emit8(0x8B)
+        emit8(0x3C)
+        emit8(0x24)
+        emit8(0xB8)
+        emit32(0xE820)
+        emit8(0xB9)
+        emit32(24)
+        emit8(0xCD)
+        emit8(0x15)
+        emit8(0x0F)
+        emit8(0x82)
+        cgFixPush(cgCodeLen, mmDone)
+        emit32(0)
+        emit8(0x3D)
+        emit32(0x534D4150)
+        emitJccLit("!=", mmDone)
+        emit8(0x46)
+        emit8(0x85)
+        emit8(0xDB)
+        emitJccLit("==", mmDone)
+        emit8(0x81)
+        emit8(0x04)
+        emit8(0x24)
+        emit32(24)
+        emitJmp(mmLoop)
+        emitLabel(mmDone)
+        emit8(0x89)
+        emit8(0xF0)
+        emit8(0x83)
+        emit8(0xC4)
+        emit8(8)
+        return 1
+    end
+    if cgStrIs(n, "bios_disk_read") == 1 && argc == 4
+        # cdecl-порядок на стеке, затем DAP прямо на стеке (INT 13h AH=42h)
+        cgX32Expr(cgCallArg(c, 0))
+        emit8(0x50)
+        cgX32Expr(cgCallArg(c, 1))
+        emit8(0x50)
+        cgX32Expr(cgCallArg(c, 2))
+        emit8(0x50)
+        cgX32Expr(cgCallArg(c, 3))
+        emit8(0x50)
+        emit8(0x83)
+        emit8(0xEC)
+        emit8(16)
+        emit8(0x8B)
+        emit8(0x44)
+        emit8(0x24)
+        emit8(0x1C)
+        emit8(0x88)
+        emit8(0xC2)
+        emit8(0xC6)
+        emit8(0x44)
+        emit8(0x24)
+        emit8(0x00)
+        emit8(16)
+        emit8(0xC6)
+        emit8(0x44)
+        emit8(0x24)
+        emit8(0x01)
+        emit8(0x00)
+        emit8(0x66)
+        emit8(0x8B)
+        emit8(0x44)
+        emit8(0x24)
+        emit8(0x14)
+        emit8(0x66)
+        emit8(0x89)
+        emit8(0x44)
+        emit8(0x24)
+        emit8(0x02)
+        emit8(0x8B)
+        emit8(0x44)
+        emit8(0x24)
+        emit8(0x10)
+        emit8(0x83)
+        emit8(0xE0)
+        emit8(0x0F)
+        emit8(0x89)
+        emit8(0x44)
+        emit8(0x24)
+        emit8(0x04)
+        emit8(0x8B)
+        emit8(0x44)
+        emit8(0x24)
+        emit8(0x10)
+        emit8(0xC1)
+        emit8(0xE8)
+        emit8(0x04)
+        emit8(0x89)
+        emit8(0x44)
+        emit8(0x24)
+        emit8(0x06)
+        emit8(0x8B)
+        emit8(0x44)
+        emit8(0x24)
+        emit8(0x18)
+        emit8(0x89)
+        emit8(0x44)
+        emit8(0x24)
+        emit8(0x08)
+        emit8(0xC7)
+        emit8(0x44)
+        emit8(0x24)
+        emit8(0x0C)
+        emit32(0)
+        emit8(0x89)
+        emit8(0xE6)
+        emit8(0xB4)
+        emit8(0x42)
+        emit8(0xCD)
+        emit8(0x13)
+        emit8(0x0F)
+        emit8(0x92)
+        emit8(0xC0)
+        emit8(0x0F)
+        emit8(0xB6)
+        emit8(0xC0)
+        emit8(0xF7)
+        emit8(0xD8)
+        emit8(0x83)
+        emit8(0xC4)
+        emit8(32)
+        return 1
+    end
+
+    # ---- float <-> int (x87) ----
+    if cgStrIs(n, "ftoi") == 1 && argc == 1
+        cgX32Expr(cgCallArg(c, 0))
+        x32EmitFtoi()
+        return 1
+    end
+    if cgStrIs(n, "itof") == 1 && argc == 1
+        cgX32Expr(cgCallArg(c, 0))
+        x32EmitItof()
+        return 1
+    end
+
+    # ---- print / println ----
+    if cgStrIs(n, "print") == 1 || cgStrIs(n, "println") == 1 || cgStrIs(n, "printLn") == 1
+        if argc != 1
+            return 0
+        end
+        var a: int = cgCallArg(c, 0)
+        # print где угодно в программе заставляет entry погасить экран ОДИН раз
+        # до main: телетайп идёт вручную по VGA-буферу (после перехода в
+        # protected mode `int` #GP'ит — реальный IVT остаётся как IDT).
+        x32ProgramPrints = 1
+        var isStr: int = 0
+        if cgTag(a) == N_STRING
+            isStr = 1
+        else
+            if cgTag(a) == N_IDENT
+                var svi: int = cgVarFind(cgF(a, 0))
+                if svi >= 0
+                    if cgTk(cgViType[svi]) == TK_STRING && cgTIsPtr(cgViType[svi]) == 0
+                        isStr = 1
+                    end
+                end
+            end
+        end
+        if isStr != 0
+            cgX32Expr(a)
+            emit8(0x89)
+            emit8(0xC6)
+            # bl = последний символ строки был '\n'? Флаг живёт в ebx:
+            # телетайп-хелпер сохраняет все регистры (pusha/popad).
+            emit8(0x53)
+            emit8(0x31)
+            emit8(0xDB)
+            var lp: int = newLabel()
+            var isChar: int = newLabel()
+            var done: int = newLabel()
+            var skipNl: int = newLabel()
+            emitLabel(lp)
+            emit8(0x0F)
+            emit8(0xB6)
+            emit8(0x06)
+            emit8(0x85)
+            emit8(0xC0)
+            emitJccLit("==", done)
+            emit8(0x46)
+            emit8(0x3C)
+            emit8(0x0A)
+            emitJccLit("!=", isChar)
+            emit8(0xB3)
+            emit8(0x01)
+            emit8(0xB0)
+            emit8(0x0D)
+            x32Tele()
+            emit8(0xB0)
+            emit8(0x0A)
+            x32Tele()
+            emitJmp(lp)
+            emitLabel(isChar)
+            emit8(0x31)
+            emit8(0xDB)
+            x32Tele()
+            emitJmp(lp)
+            emitLabel(done)
+            # хвостовой CRLF — только если строка не закончилась на '\n'
+            emit8(0x85)
+            emit8(0xDB)
+            emitJccLit("!=", skipNl)
+            emit8(0xB0)
+            emit8(0x0D)
+            x32Tele()
+            emit8(0xB0)
+            emit8(0x0A)
+            x32Tele()
+            emitLabel(skipNl)
+            emit8(0x5B)
+        else
+            if cgIsFloatExpr(a) == 1
+                # тот же формат, что у x64 console: опциональный '-', целые
+                # цифры, '.', до 6 знаков после точки с ранним выходом при нуле
+                #
+                # кадр 16 байт: [esp] биты значения/доли, [esp+4] скретч,
+                # [esp+8] сохранённый CW, [esp+12] счётчик цифр
+                emit8(0x83)
+                emit8(0xEC)
+                emit8(0x10)
+                cgX32Expr(a)
+                emit8(0x89)
+                emit8(0x04)
+                emit8(0x24)
+                emit8(0xA9)
+                emit32(0x80000000)
+                var posF: int = newLabel()
+                emitJccLit("==", posF)
+                emit8(0xB0)
+                emit8(0x2D)
+                x32Tele()
+                emit8(0x81)
+                emit8(0x24)
+                emit8(0x24)
+                emit32(0x7FFFFFFF)
+                emitLabel(posF)
+                emit8(0xD9)
+                emit8(0x7C)
+                emit8(0x24)
+                emit8(0x08)
+                emit8(0x66)
+                emit8(0x8B)
+                emit8(0x44)
+                emit8(0x24)
+                emit8(0x08)
+                emit8(0x66)
+                emit8(0x0D)
+                emit32(0x0C00)
+                emit8(0x66)
+                emit8(0x89)
+                emit8(0x44)
+                emit8(0x24)
+                emit8(0x04)
+                emit8(0xD9)
+                emit8(0x6C)
+                emit8(0x24)
+                emit8(0x04)
+                emit8(0xD9)
+                emit8(0x04)
+                emit8(0x24)
+                emit8(0xDB)
+                emit8(0x5C)
+                emit8(0x24)
+                emit8(0x04)
+                # ---- целые цифры ----
+                emit8(0x8B)
+                emit8(0x44)
+                emit8(0x24)
+                emit8(0x04)
+                emit8(0x85)
+                emit8(0xC0)
+                var fzero: int = newLabel()
+                emitJccLit("==", fzero)
+                emit8(0x68)
+                emit32(0x01000000)
+                emit8(0xB9)
+                emit32(10)
+                var fdloop: int = newLabel()
+                emitLabel(fdloop)
+                emit8(0x31)
+                emit8(0xD2)
+                emit8(0xF7)
+                emit8(0xF1)
+                emit8(0x80)
+                emit8(0xC2)
+                emit8(0x30)
+                emit8(0x52)
+                emit8(0x85)
+                emit8(0xC0)
+                emitJccLit("!=", fdloop)
+                var ftdone: int = newLabel()
+                emitJmp(ftdone)
+                emitLabel(fzero)
+                emit8(0x68)
+                emit32(0x01000000)
+                emit8(0x68)
+                emit32(0x30)
+                emitLabel(ftdone)
+                var ftloop: int = newLabel()
+                var ftend: int = newLabel()
+                emitLabel(ftloop)
+                emit8(0x58)
+                emit8(0x3D)
+                emit32(0x01000000)
+                emitJccLit("==", ftend)
+                x32Tele()
+                emitJmp(ftloop)
+                emitLabel(ftend)
+                # ---- '.' ----
+                emit8(0xB0)
+                emit8(0x2E)
+                x32Tele()
+                # ---- доля = value - (float)intPart ----
+                emit8(0xD9)
+                emit8(0x04)
+                emit8(0x24)
+                emit8(0xDB)
+                emit8(0x44)
+                emit8(0x24)
+                emit8(0x04)
+                emit8(0xDE)
+                emit8(0xE9)
+                emit8(0xD9)
+                emit8(0x1C)
+                emit8(0x24)
+                emit8(0xC7)
+                emit8(0x44)
+                emit8(0x24)
+                emit8(0x0C)
+                emit32(6)
+                var floopL: int = newLabel()
+                var fendL: int = newLabel()
+                emitLabel(floopL)
+                emit8(0xC7)
+                emit8(0x44)
+                emit8(0x24)
+                emit8(0x04)
+                emit32(0x41200000)
+                emit8(0xD9)
+                emit8(0x04)
+                emit8(0x24)
+                emit8(0xD8)
+                emit8(0x4C)
+                emit8(0x24)
+                emit8(0x04)
+                emit8(0xD9)
+                emit8(0x1C)
+                emit8(0x24)
+                emit8(0xD9)
+                emit8(0x04)
+                emit8(0x24)
+                emit8(0xDB)
+                emit8(0x5C)
+                emit8(0x24)
+                emit8(0x04)
+                emit8(0xD9)
+                emit8(0x04)
+                emit8(0x24)
+                emit8(0xDB)
+                emit8(0x44)
+                emit8(0x24)
+                emit8(0x04)
+                emit8(0xDE)
+                emit8(0xE9)
+                emit8(0xD9)
+                emit8(0x1C)
+                emit8(0x24)
+                emit8(0x8B)
+                emit8(0x44)
+                emit8(0x24)
+                emit8(0x04)
+                emit8(0x04)
+                emit8(0x30)
+                x32Tele()
+                emit8(0x83)
+                emit8(0x3C)
+                emit8(0x24)
+                emit8(0x00)
+                emitJccLit("==", fendL)
+                emit8(0x83)
+                emit8(0x6C)
+                emit8(0x24)
+                emit8(0x0C)
+                emit8(0x01)
+                emitJccLit("!=", floopL)
+                emitLabel(fendL)
+                emit8(0xD9)
+                emit8(0x6C)
+                emit8(0x24)
+                emit8(0x08)
+                emit8(0x83)
+                emit8(0xC4)
+                emit8(0x10)
+            else
+                cgX32Expr(a)
+                emit8(0x85)
+                emit8(0xC0)
+                var pos: int = newLabel()
+                emitJccLit(">=", pos)
+                emit8(0x50)
+                emit8(0xB0)
+                emit8(0x2D)
+                x32Tele()
+                emit8(0x58)
+                emit8(0xF7)
+                emit8(0xD8)
+                emitLabel(pos)
+                var zero: int = newLabel()
+                var emitDig: int = newLabel()
+                emit8(0x85)
+                emit8(0xC0)
+                emitJccLit("==", zero)
+                emit8(0x68)
+                emit32(0x01000000)
+                emit8(0xB9)
+                emit32(10)
+                var dloop: int = newLabel()
+                emitLabel(dloop)
+                emit8(0x31)
+                emit8(0xD2)
+                emit8(0xF7)
+                emit8(0xF1)
+                emit8(0x80)
+                emit8(0xC2)
+                emit8(0x30)
+                emit8(0x52)
+                emit8(0x85)
+                emit8(0xC0)
+                emitJccLit("!=", dloop)
+                emitJmp(emitDig)
+                emitLabel(zero)
+                emit8(0x68)
+                emit32(0x01000000)
+                emit8(0x68)
+                emit32(0x30)
+                emitLabel(emitDig)
+                var tloop: int = newLabel()
+                var tend: int = newLabel()
+                emitLabel(tloop)
+                emit8(0x58)
+                emit8(0x3D)
+                emit32(0x01000000)
+                emitJccLit("==", tend)
+                x32Tele()
+                emitJmp(tloop)
+                emitLabel(tend)
+            end
+            # хвостовой перевод строки для чисел и float: CR, затем LF
+            emit8(0xB0)
+            emit8(0x0D)
+            x32Tele()
+            emit8(0xB0)
+            emit8(0x0A)
+            x32Tele()
+        end
+        return 1
+    end
+
+    # ---- memory primitives (parser-known builtins) ----
+    if cgStrIs(n, "mem_set") == 1 && argc == 3
+        cgX32ValueAs(cgCallArg(c, 0), 0)
+        emit8(0x50)
+        cgX32ValueAs(cgCallArg(c, 1), 0)
+        emit8(0x50)
+        cgX32ValueAs(cgCallArg(c, 2), 0)
+        emit8(0x50)
+        emit8(0x59)
+        emit8(0x58)
+        emit8(0x5F)
+        emit8(0x89)
+        emit8(0xCA)
+        emit8(0x85)
+        emit8(0xC9)
+        var mSetDone: int = newLabel()
+        emitJccLit("<=", mSetDone)
+        emit8(0xFC)
+        emit8(0xF3)
+        emit8(0xAA)
+        emitLabel(mSetDone)
+        emit8(0x89)
+        emit8(0xD0)
+        return 1
+    end
+    if cgStrIs(n, "mem_copy") == 1 && argc == 3
+        cgX32ValueAs(cgCallArg(c, 0), 0)
+        emit8(0x50)
+        cgX32ValueAs(cgCallArg(c, 1), 0)
+        emit8(0x50)
+        cgX32ValueAs(cgCallArg(c, 2), 0)
+        emit8(0x50)
+        emit8(0x59)
+        emit8(0x5E)
+        emit8(0x5F)
+        emit8(0x89)
+        emit8(0xCA)
+        emit8(0x85)
+        emit8(0xC9)
+        var mCopyDone: int = newLabel()
+        emitJccLit("<=", mCopyDone)
+        emit8(0xFC)
+        emit8(0xF3)
+        emit8(0xA4)
+        emitLabel(mCopyDone)
+        emit8(0x89)
+        emit8(0xD0)
+        return 1
+    end
+    if cgStrIs(n, "mem_cmp") == 1 && argc == 3
+        cgX32ValueAs(cgCallArg(c, 0), 0)
+        emit8(0x50)
+        cgX32ValueAs(cgCallArg(c, 1), 0)
+        emit8(0x50)
+        cgX32ValueAs(cgCallArg(c, 2), 0)
+        emit8(0x50)
+        emit8(0x59)
+        emit8(0x5E)
+        emit8(0x5F)
+        emit8(0x31)
+        emit8(0xC0)
+        emit8(0x85)
+        emit8(0xC9)
+        var mCmpDone: int = newLabel()
+        var mCmpDiff: int = newLabel()
+        var mCmpLoop: int = newLabel()
+        emitJccLit("<=", mCmpDone)
+        emitLabel(mCmpLoop)
+        emit8(0x8A)
+        emit8(0x16)
+        emit8(0x38)
+        emit8(0x17)
+        emitJccLit("!=", mCmpDiff)
+        emit8(0x46)
+        emit8(0x47)
+        emit8(0x49)
+        emitJccLit("!=", mCmpLoop)
+        emitJmp(mCmpDone)
+        emitLabel(mCmpDiff)
+        emit8(0xB8)
+        emit32(1)
+        emitLabel(mCmpDone)
+        return 1
+    end
+
+    # ---- 32-bit heap: bump + first-fit free list ----
+    if cgStrIs(n, "alloc") == 1 && argc == 1
+        cgX32Expr(cgCallArg(c, 0))
+        cgX32HeapAlloc()
+        return 1
+    end
+    if cgStrIs(n, "free") == 1 && argc == 1
+        cgX32Expr(cgCallArg(c, 0))
+        cgX32HeapFree()
+        return 1
+    end
+
+    # ---- arena: [capacity:4][used:4], data at handle+8 ----
+    if cgStrIs(n, "arenaCreate") == 1 && argc == 1
+        cgX32Expr(cgCallArg(c, 0))
+        emit8(0x50)
+        emit8(0x8B)
+        emit8(0x04)
+        emit8(0x24)
+        emit8(0x83)
+        emit8(0xC0)
+        emit8(0x08)
+        cgX32HeapAlloc()
+        emit8(0x59)
+        var acDone: int = newLabel()
+        emit8(0x85)
+        emit8(0xC0)
+        emitJccRaw(0x84, acDone)
+        emit8(0x89)
+        emit8(0x08)
+        emit8(0xC7)
+        emit8(0x40)
+        emit8(0x04)
+        emit32(0)
+        emitLabel(acDone)
+        return 1
+    end
+    if cgStrIs(n, "arenaAlloc") == 1 && argc == 2
+        cgX32Expr(cgCallArg(c, 0))
+        emit8(0x50)
+        cgX32Expr(cgCallArg(c, 1))
+        emit8(0x50)
+        emit8(0x59)
+        emit8(0x5A)
+        var aaFail: int = newLabel()
+        var aaDone: int = newLabel()
+        emit8(0x85)
+        emit8(0xD2)
+        emitJccRaw(0x84, aaFail)
+        emit8(0x8B)
+        emit8(0x42)
+        emit8(0x04)
+        emit8(0x89)
+        emit8(0xC6)
+        emit8(0x01)
+        emit8(0xCE)
+        emitJccRaw(0x82, aaFail)
+        emit8(0x3B)
+        emit8(0x32)
+        emitJccRaw(0x87, aaFail)
+        emit8(0x89)
+        emit8(0x72)
+        emit8(0x04)
+        emit8(0x8D)
+        emit8(0x44)
+        emit8(0x02)
+        emit8(0x08)
+        emitJmp(aaDone)
+        emitLabel(aaFail)
+        emit8(0x31)
+        emit8(0xC0)
+        emitLabel(aaDone)
+        return 1
+    end
+    if cgStrIs(n, "arenaReset") == 1 && argc == 1
+        cgX32Expr(cgCallArg(c, 0))
+        var arDone: int = newLabel()
+        emit8(0x85)
+        emit8(0xC0)
+        emitJccRaw(0x84, arDone)
+        emit8(0xC7)
+        emit8(0x40)
+        emit8(0x04)
+        emit32(0)
+        emitLabel(arDone)
+        emit8(0x31)
+        emit8(0xC0)
+        return 1
+    end
+    if cgStrIs(n, "arenaDestroy") == 1 && argc == 1
+        cgX32Expr(cgCallArg(c, 0))
+        cgX32HeapFree()
+        return 1
+    end
+
+    # ---- pool: [blockSize:4][count:4][nextIdx:4][freeHead:4], data at +16 ----
+    if cgStrIs(n, "poolCreate") == 1 && argc == 2
+        cgX32ValueAs(cgCallArg(c, 0), 0)
+        emit8(0x50)
+        cgX32ValueAs(cgCallArg(c, 1), 0)
+        emit8(0x50)
+        emit8(0x59)
+        emit8(0x5A)
+        emit8(0x89)
+        emit8(0xD0)
+        emit8(0x0F)
+        emit8(0xAF)
+        emit8(0xC1)
+        emit8(0x83)
+        emit8(0xC0)
+        emit8(0x10)
+        emit8(0x52)
+        emit8(0x51)
+        cgX32HeapAlloc()
+        emit8(0x59)
+        emit8(0x5A)
+        var pcDone: int = newLabel()
+        emit8(0x85)
+        emit8(0xC0)
+        emitJccRaw(0x84, pcDone)
+        emit8(0x89)
+        emit8(0x10)
+        emit8(0x89)
+        emit8(0x48)
+        emit8(0x04)
+        emit8(0xC7)
+        emit8(0x40)
+        emit8(0x08)
+        emit32(0)
+        emit8(0xC7)
+        emit8(0x40)
+        emit8(0x0C)
+        emit32(0xFFFFFFFF)
+        emitLabel(pcDone)
+        return 1
+    end
+    if cgStrIs(n, "poolAlloc") == 1 && argc == 1
+        cgX32ValueAs(cgCallArg(c, 0), 0)
+        emit8(0x89)
+        emit8(0xC2)
+        var paDone: int = newLabel()
+        var paFail: int = newLabel()
+        var paFree: int = newLabel()
+        emit8(0x85)
+        emit8(0xD2)
+        emitJccRaw(0x84, paFail)
+        emit8(0x8B)
+        emit8(0x4A)
+        emit8(0x0C)
+        emit8(0x83)
+        emit8(0xF9)
+        emit8(0xFF)
+        emitJccLit("!=", paFree)
+        emit8(0x8B)
+        emit8(0x42)
+        emit8(0x08)
+        emit8(0x3B)
+        emit8(0x42)
+        emit8(0x04)
+        emitJccLit(">=", paFail)
+        emit8(0x8B)
+        emit8(0x32)
+        emit8(0x0F)
+        emit8(0xAF)
+        emit8(0xF0)
+        emit8(0x8D)
+        emit8(0x5C)
+        emit8(0x32)
+        emit8(0x10)
+        emit8(0x83)
+        emit8(0x42)
+        emit8(0x08)
+        emit8(0x01)
+        emit8(0x89)
+        emit8(0xD8)
+        emitJmp(paDone)
+        emitLabel(paFree)
+        emit8(0x89)
+        emit8(0xC8)
+        emit8(0x8B)
+        emit8(0x4A)
+        emit8(0x04)
+        emit8(0x83)
+        emit8(0xC1)
+        emit8(0x08)
+        emit8(0x0F)
+        emit8(0xAF)
+        emit8(0xC8)
+        emit8(0x8D)
+        emit8(0x5C)
+        emit8(0x0A)
+        emit8(0x10)
+        emit8(0x8B)
+        emit8(0x0B)
+        emit8(0x89)
+        emit8(0x4A)
+        emit8(0x0C)
+        emit8(0x89)
+        emit8(0xD8)
+        emitJmp(paDone)
+        emitLabel(paFail)
+        emit8(0x31)
+        emit8(0xC0)
+        emitLabel(paDone)
+        return 1
+    end
+    if cgStrIs(n, "poolFree") == 1 && argc == 2
+        cgX32ValueAs(cgCallArg(c, 0), 0)
+        emit8(0x50)
+        cgX32ValueAs(cgCallArg(c, 1), 0)
+        emit8(0x50)
+        emit8(0x58)
+        emit8(0x5B)
+        var pfDone: int = newLabel()
+        emit8(0x85)
+        emit8(0xDB)
+        emitJccRaw(0x84, pfDone)
+        emit8(0x85)
+        emit8(0xC0)
+        emitJccRaw(0x84, pfDone)
+        emit8(0x29)
+        emit8(0xD8)
+        emit8(0x83)
+        emit8(0xE8)
+        emit8(0x10)
+        emit8(0x31)
+        emit8(0xD2)
+        emit8(0x8B)
+        emit8(0x0B)
+        emit8(0xF7)
+        emit8(0xF1)
+        emit8(0x89)
+        emit8(0xC6)
+        emit8(0x0F)
+        emit8(0xAF)
+        emit8(0xC1)
+        emit8(0x8D)
+        emit8(0x7C)
+        emit8(0x03)
+        emit8(0x10)
+        emit8(0x8B)
+        emit8(0x4B)
+        emit8(0x0C)
+        emit8(0x89)
+        emit8(0x0F)
+        emit8(0x89)
+        emit8(0x73)
+        emit8(0x0C)
+        emitLabel(pfDone)
+        emit8(0x31)
+        emit8(0xC0)
+        return 1
+    end
+    if cgStrIs(n, "poolReset") == 1 && argc == 1
+        cgX32ValueAs(cgCallArg(c, 0), 0)
+        var prDone: int = newLabel()
+        emit8(0x85)
+        emit8(0xC0)
+        emitJccRaw(0x84, prDone)
+        emit8(0xC7)
+        emit8(0x40)
+        emit8(0x08)
+        emit32(0)
+        emit8(0xC7)
+        emit8(0x40)
+        emit8(0x0C)
+        emit32(0xFFFFFFFF)
+        emitLabel(prDone)
+        emit8(0x31)
+        emit8(0xC0)
+        return 1
+    end
+    if cgStrIs(n, "poolDestroy") == 1 && argc == 1
+        cgX32ValueAs(cgCallArg(c, 0), 0)
+        cgX32HeapFree()
+        return 1
+    end
+
+    # ---- slot: header [maxCount][dataSize][freeHead][aliveCount] at +0,
+    #      slots at +16, stride = dataSize+8, slot = [gen:4][nextFree:4][data].
+    #      32-bit handle = (generation << 16) | slotIndex. The generation is
+    #      bumped BEFORE the handle is packed, so handle 0 is never a live slot.
+    if cgStrIs(n, "slotCreate") == 1 && argc == 2
+        cgX32ValueAs(cgCallArg(c, 0), 0)
+        emit8(0x50)
+        cgX32ValueAs(cgCallArg(c, 1), 0)
+        emit8(0x50)
+        emit8(0x8B)
+        emit8(0x0C)
+        emit8(0x24)
+        emit8(0x8B)
+        emit8(0x54)
+        emit8(0x24)
+        emit8(0x04)
+        emit8(0x8D)
+        emit8(0x41)
+        emit8(0x08)
+        emit8(0x0F)
+        emit8(0xAF)
+        emit8(0xC2)
+        emit8(0x83)
+        emit8(0xC0)
+        emit8(0x10)
+        emit8(0x52)
+        emit8(0x51)
+        cgX32HeapAlloc()
+        emit8(0x59)
+        emit8(0x5A)
+        var scDone: int = newLabel()
+        emit8(0x85)
+        emit8(0xC0)
+        emitJccRaw(0x84, scDone)
+        emit8(0x89)
+        emit8(0x10)
+        emit8(0x89)
+        emit8(0x48)
+        emit8(0x04)
+        emit8(0xC7)
+        emit8(0x40)
+        emit8(0x08)
+        emit32(0xFFFFFFFF)
+        emit8(0xC7)
+        emit8(0x40)
+        emit8(0x0C)
+        emit32(0)
+        emitLabel(scDone)
+        return 1
+    end
+    if cgStrIs(n, "slotSpawn") == 1 && argc == 1
+        cgX32ValueAs(cgCallArg(c, 0), 0)
+        emit8(0x89)
+        emit8(0xC2)
+        var ssDone: int = newLabel()
+        var ssFail: int = newLabel()
+        var ssFree: int = newLabel()
+        emit8(0x85)
+        emit8(0xD2)
+        emitJccRaw(0x84, ssFail)
+        emit8(0x8B)
+        emit8(0x4A)
+        emit8(0x08)
+        emit8(0x83)
+        emit8(0xF9)
+        emit8(0xFF)
+        emitJccLit("!=", ssFree)
+        emit8(0x8B)
+        emit8(0x42)
+        emit8(0x0C)
+        emit8(0x8B)
+        emit8(0x0A)
+        emit8(0x39)
+        emit8(0xC8)
+        emitJccLit(">=", ssFail)
+        emit8(0x8B)
+        emit8(0x4A)
+        emit8(0x04)
+        emit8(0x83)
+        emit8(0xC1)
+        emit8(0x08)
+        emit8(0x0F)
+        emit8(0xAF)
+        emit8(0xC8)
+        emit8(0x89)
+        emit8(0xD3)
+        emit8(0x01)
+        emit8(0xCB)
+        emit8(0x83)
+        emit8(0xC3)
+        emit8(0x10)
+        emit8(0x83)
+        emit8(0x03)
+        emit8(0x01)
+        emit8(0x8B)
+        emit8(0x0B)
+        emit8(0xC1)
+        emit8(0xE1)
+        emit8(0x10)
+        emit8(0x25)
+        emit32(0xFFFF)
+        emit8(0x09)
+        emit8(0xC8)
+        emit8(0x83)
+        emit8(0x42)
+        emit8(0x0C)
+        emit8(0x01)
+        emitJmp(ssDone)
+        emitLabel(ssFree)
+        emit8(0x89)
+        emit8(0xC8)
+        emit8(0x8B)
+        emit8(0x4A)
+        emit8(0x04)
+        emit8(0x83)
+        emit8(0xC1)
+        emit8(0x08)
+        emit8(0x0F)
+        emit8(0xAF)
+        emit8(0xC8)
+        emit8(0x89)
+        emit8(0xD3)
+        emit8(0x01)
+        emit8(0xCB)
+        emit8(0x83)
+        emit8(0xC3)
+        emit8(0x10)
+        emit8(0x8B)
+        emit8(0x4B)
+        emit8(0x04)
+        emit8(0x89)
+        emit8(0x4A)
+        emit8(0x08)
+        emit8(0x83)
+        emit8(0x03)
+        emit8(0x01)
+        emit8(0x8B)
+        emit8(0x0B)
+        emit8(0xC1)
+        emit8(0xE1)
+        emit8(0x10)
+        emit8(0x25)
+        emit32(0xFFFF)
+        emit8(0x09)
+        emit8(0xC8)
+        emit8(0x83)
+        emit8(0x42)
+        emit8(0x0C)
+        emit8(0x01)
+        emitJmp(ssDone)
+        emitLabel(ssFail)
+        emit8(0x31)
+        emit8(0xC0)
+        emitLabel(ssDone)
+        return 1
+    end
+    if cgStrIs(n, "slotKill") == 1 && argc == 2
+        cgX32ValueAs(cgCallArg(c, 0), 0)
+        emit8(0x50)
+        cgX32ValueAs(cgCallArg(c, 1), 0)
+        emit8(0x50)
+        emit8(0x58)
+        emit8(0x5A)
+        var skDone: int = newLabel()
+        emit8(0x85)
+        emit8(0xD2)
+        emitJccRaw(0x84, skDone)
+        emit8(0x25)
+        emit32(0xFFFF)
+        emit8(0x8B)
+        emit8(0x4A)
+        emit8(0x04)
+        emit8(0x83)
+        emit8(0xC1)
+        emit8(0x08)
+        emit8(0x0F)
+        emit8(0xAF)
+        emit8(0xC8)
+        emit8(0x89)
+        emit8(0xD3)
+        emit8(0x01)
+        emit8(0xCB)
+        emit8(0x83)
+        emit8(0xC3)
+        emit8(0x10)
+        emit8(0x83)
+        emit8(0x03)
+        emit8(0x01)
+        emit8(0x8B)
+        emit8(0x4A)
+        emit8(0x08)
+        emit8(0x89)
+        emit8(0x4B)
+        emit8(0x04)
+        emit8(0x89)
+        emit8(0x42)
+        emit8(0x08)
+        emit8(0x83)
+        emit8(0x6A)
+        emit8(0x0C)
+        emit8(0x01)
+        emitLabel(skDone)
+        emit8(0x31)
+        emit8(0xC0)
+        return 1
+    end
+    if cgStrIs(n, "slotGetI64") == 1 && argc == 3
+        cgX32ValueAs(cgCallArg(c, 0), 0)
+        emit8(0x50)
+        cgX32ValueAs(cgCallArg(c, 1), 0)
+        emit8(0x50)
+        cgX32ValueAs(cgCallArg(c, 2), 0)
+        emit8(0x50)
+        emit8(0x59)
+        emit8(0x5A)
+        emit8(0x5B)
+        var sgDone: int = newLabel()
+        var sgFail: int = newLabel()
+        emit8(0x85)
+        emit8(0xDB)
+        emitJccRaw(0x84, sgFail)
+        emit8(0x81)
+        emit8(0xE2)
+        emit32(0xFFFF)
+        emit8(0x8B)
+        emit8(0x73)
+        emit8(0x04)
+        emit8(0x83)
+        emit8(0xC6)
+        emit8(0x08)
+        emit8(0x0F)
+        emit8(0xAF)
+        emit8(0xF2)
+        emit8(0x8D)
+        emit8(0x44)
+        emit8(0x33)
+        emit8(0x10)
+        emit8(0x01)
+        emit8(0xC8)
+        emit8(0x8B)
+        emit8(0x00)
+        emitJmp(sgDone)
+        emitLabel(sgFail)
+        emit8(0x31)
+        emit8(0xC0)
+        emitLabel(sgDone)
+        return 1
+    end
+    if cgStrIs(n, "slotGetF32") == 1 && argc == 3
+        cgX32ValueAs(cgCallArg(c, 0), 0)
+        emit8(0x50)
+        cgX32ValueAs(cgCallArg(c, 1), 0)
+        emit8(0x50)
+        cgX32ValueAs(cgCallArg(c, 2), 0)
+        emit8(0x50)
+        emit8(0x59)
+        emit8(0x5A)
+        emit8(0x5B)
+        var sgfDone: int = newLabel()
+        var sgfFail: int = newLabel()
+        emit8(0x85)
+        emit8(0xDB)
+        emitJccRaw(0x84, sgfFail)
+        emit8(0x81)
+        emit8(0xE2)
+        emit32(0xFFFF)
+        emit8(0x8B)
+        emit8(0x73)
+        emit8(0x04)
+        emit8(0x83)
+        emit8(0xC6)
+        emit8(0x08)
+        emit8(0x0F)
+        emit8(0xAF)
+        emit8(0xF2)
+        emit8(0x8D)
+        emit8(0x44)
+        emit8(0x33)
+        emit8(0x10)
+        emit8(0x01)
+        emit8(0xC8)
+        emit8(0x8B)
+        emit8(0x00)
+        emitJmp(sgfDone)
+        emitLabel(sgfFail)
+        emit8(0x31)
+        emit8(0xC0)
+        emitLabel(sgfDone)
+        return 1
+    end
+    if cgStrIs(n, "slotSetI64") == 1 && argc == 4
+        cgX32ValueAs(cgCallArg(c, 0), 0)
+        emit8(0x50)
+        cgX32ValueAs(cgCallArg(c, 1), 0)
+        emit8(0x50)
+        cgX32ValueAs(cgCallArg(c, 2), 0)
+        emit8(0x50)
+        cgX32ValueAs(cgCallArg(c, 3), 0)
+        emit8(0x50)
+        emit8(0x58)
+        emit8(0x59)
+        emit8(0x5A)
+        emit8(0x5B)
+        var stDone: int = newLabel()
+        emit8(0x85)
+        emit8(0xDB)
+        emitJccRaw(0x84, stDone)
+        emit8(0x81)
+        emit8(0xE2)
+        emit32(0xFFFF)
+        emit8(0x8B)
+        emit8(0x73)
+        emit8(0x04)
+        emit8(0x83)
+        emit8(0xC6)
+        emit8(0x08)
+        emit8(0x0F)
+        emit8(0xAF)
+        emit8(0xF2)
+        emit8(0x8D)
+        emit8(0x7C)
+        emit8(0x33)
+        emit8(0x10)
+        emit8(0x01)
+        emit8(0xCF)
+        emit8(0x89)
+        emit8(0x07)
+        emitLabel(stDone)
+        emit8(0x31)
+        emit8(0xC0)
+        return 1
+    end
+    if cgStrIs(n, "slotSetF32") == 1 && argc == 4
+        cgX32ValueAs(cgCallArg(c, 0), 0)
+        emit8(0x50)
+        cgX32ValueAs(cgCallArg(c, 1), 0)
+        emit8(0x50)
+        cgX32ValueAs(cgCallArg(c, 2), 0)
+        emit8(0x50)
+        cgX32FloatBits(cgCallArg(c, 3))
+        emit8(0x50)
+        emit8(0x58)
+        emit8(0x59)
+        emit8(0x5A)
+        emit8(0x5B)
+        var stfDone: int = newLabel()
+        emit8(0x85)
+        emit8(0xDB)
+        emitJccRaw(0x84, stfDone)
+        emit8(0x81)
+        emit8(0xE2)
+        emit32(0xFFFF)
+        emit8(0x8B)
+        emit8(0x73)
+        emit8(0x04)
+        emit8(0x83)
+        emit8(0xC6)
+        emit8(0x08)
+        emit8(0x0F)
+        emit8(0xAF)
+        emit8(0xF2)
+        emit8(0x8D)
+        emit8(0x7C)
+        emit8(0x33)
+        emit8(0x10)
+        emit8(0x01)
+        emit8(0xCF)
+        emit8(0x89)
+        emit8(0x07)
+        emitLabel(stfDone)
+        emit8(0x31)
+        emit8(0xC0)
+        return 1
+    end
+    if cgStrIs(n, "slotCount") == 1 && argc == 1
+        cgX32ValueAs(cgCallArg(c, 0), 0)
+        var scDone2: int = newLabel()
+        var scZero: int = newLabel()
+        emit8(0x85)
+        emit8(0xC0)
+        emitJccRaw(0x84, scZero)
+        emit8(0x8B)
+        emit8(0x40)
+        emit8(0x0C)
+        emitJmp(scDone2)
+        emitLabel(scZero)
+        emit8(0x31)
+        emit8(0xC0)
+        emitLabel(scDone2)
+        return 1
+    end
+    if cgStrIs(n, "slotReset") == 1 && argc == 1
+        cgX32ValueAs(cgCallArg(c, 0), 0)
+        var srDone: int = newLabel()
+        emit8(0x85)
+        emit8(0xC0)
+        emitJccRaw(0x84, srDone)
+        emit8(0xC7)
+        emit8(0x40)
+        emit8(0x08)
+        emit32(0xFFFFFFFF)
+        emit8(0xC7)
+        emit8(0x40)
+        emit8(0x0C)
+        emit32(0)
+        emitLabel(srDone)
+        emit8(0x31)
+        emit8(0xC0)
+        return 1
+    end
+    if cgStrIs(n, "slotDestroy") == 1 && argc == 1
+        cgX32ValueAs(cgCallArg(c, 0), 0)
+        cgX32HeapFree()
+        return 1
+    end
+
+    return 0
+end
+
+# ===================== функция =====================
+
+func cgX32Function(fid: int) -> int
+    if fid == 0
+        return 1
+    end
+    if cgF(fid, 11) != 0
+        return 0
+    end
+    cgFuncOffsetPut(cgF(fid, 0), cgCodeLen)
+    x32SetupFunc(fid)
+
+    var frame: int = ((cgLocals + 15) / 16) * 16
+    cgFuncEndLabel = newLabel()
+
+    emit8(0x55)
+    emit8(0x89)
+    emit8(0xE5)
+    if frame > 0
+        if frame <= 127
+            emit8(0x83)
+            emit8(0xEC)
+            emit8(frame)
+        else
+            emit8(0x81)
+            emit8(0xEC)
+            emit32(frame)
+        end
+    end
+
+    cgX32Block(cgF(fid, 9), cgF(fid, 10))
+
+    emitLabel(cgFuncEndLabel)
+    emit8(0xC9)
+    emit8(0xC3)
+    return 0
+end
+
+# ===================== entry point =====================
+
+func cgX32Entry()
+    cgEntryPointCodeOffset = cgCodeLen
+    emit8(0xFA)
+    emit8(0xBC)
+    emit32(0x90000)
+    # Один экран перед main, если программа печатает вообще: ровно один раз,
+    # где бы ни стоял первый print (в цикле он стёр бы строки прошлой итерации)
+    if x32ProgramPrints != 0
+        emit8(0xBF)
+        emit32(0xB8000)
+        emit8(0xB9)
+        emit32(2000)
+        emit8(0x66)
+        emit8(0xB8)
+        emit8(0x20)
+        emit8(0x07)
+        emit8(0x66)
+        emit8(0xF3)
+        emit8(0xAB)
+        emit8(0xC7)
+        emit8(0x04)
+        emit8(0x25)
+        emit32(0x7E00)
+        emit32(0)
+    end
+    # Глобальные инициализаторы. Flat-образ кладёт окно глобалов нулями, а
+    # `var g: int = 5` / `var s: string = "..."` должны получить значения до
+    # main — аналог Codegen::emitGlobalInit (codegen.cpp:1921). Порядок —
+    # порядок H_GLOBALS; каждый инициализатор вычисляется тем же
+    # cgX32ValueAs, что и обычное присваивание, и пишется абсолютным
+    # mov [disp32],eax (фикстура патчится cgBiosWriteFlatImage).
+    cgVarClear()
+    cgPopulateGlobalVarInfos()
+    var gs: int = cgH(H_GLOBALS)
+    var gl: int = cgH(H_GLOBALS + 1)
+    var gi: int = 0
+    while gi < gl
+        var gid: int = cgSide(gs + gi)
+        if gid != 0 && cgF(gid, 7) != 0
+            var gvi: int = cgVarFind(cgF(gid, 0))
+            if gvi >= 0 && cgViGlobal[gvi] != 0
+                cgX32ValueAs(cgF(gid, 7), cgFAddr(gid, 1))
+                x32StoreGlobalEaxImpl(cgViOff[gvi])
+            end
+        end
+        gi = gi + 1
+    end
+    if cgErr != 0
+        return
+    end
+    # entryName — ZAST-strId, а не сырой .z-литерал: cgFuncOffsetFind /
+    # cgPushCallFix сравнивают через cgStrIdsEq (читает по cgStrBase + id),
+    # и указатель на роdata драйвера дал бы вайлд-адрес (как в cg_real16.z:147).
+    var entryName: int = cgStrSynth("main")
+    if cgFuncOffsetFind(entryName) < 0
+        var fs: int = cgH(H_FUNCS)
+        var fl: int = cgH(H_FUNCS + 1)
+        var i: int = 0
+        while i < fl
+            var fid: int = cgSide(fs + i)
+            if cgTag(fid) == N_FUNC && cgF(fid, 11) == 0
+                entryName = cgF(fid, 0)
+                break
+            end
+            i = i + 1
+        end
+    end
+    emit8(0xE8)
+    cgPushCallFix(cgCodeLen, entryName)
+    emit32(0)
+    var l: int = newLabel()
+    emitLabel(l)
+    emit8(0xF4)
+    emit8(0xEB)
+    emit8(0xFD)
+    if x32TeleNeeded != 0
+        cgX32TeleHelper()
+    end
+end
+
+# Программный телетайп: AL = символ, AH = атрибут, состояние экрана в [0x7E00]
+# (индекс ячейки 0..1999). Обычные записи в 0xB8000, CR = колонка 0,
+# LF = следующая строка, прокрутка при выходе за 25-ю строку.
+func cgX32TeleHelper()
+    if x32TeleEmitted != 0
+        return
+    end
+    x32TeleEmitted = 1
+    var telePos: int = cgCodeLen
+    var i: int = 0
+    while i < x32TeleCallN
+        var cp: int = x32TeleCallPos[i]
+        var disp: int = telePos - (cp + 4)
+        poke8(cgCode + cp, disp & 0xFF)
+        poke8(cgCode + cp + 1, (disp >> 8) & 0xFF)
+        poke8(cgCode + cp + 2, (disp >> 16) & 0xFF)
+        poke8(cgCode + cp + 3, (disp >> 24) & 0xFF)
+        i = i + 1
+    end
+
+    var crL: int = newLabel()
+    var lfL: int = newLabel()
+    var scrollL: int = newLabel()
+    var doneL: int = newLabel()
+
+    emit8(0x60)
+    emit8(0x8B)
+    emit8(0x0C)
+    emit8(0x25)
+    emit32(0x7E00)
+    emit8(0x3C)
+    emit8(0x0D)
+    emitJccLit("==", crL)
+    emit8(0x3C)
+    emit8(0x0A)
+    emitJccLit("==", lfL)
+    emit8(0x89)
+    emit8(0xCA)
+    emit8(0xD1)
+    emit8(0xE2)
+    emit8(0x81)
+    emit8(0xC2)
+    emit32(0xB8000)
+    emit8(0x66)
+    emit8(0x89)
+    emit8(0x02)
+    emit8(0x41)
+    emit8(0x89)
+    emit8(0x0C)
+    emit8(0x25)
+    emit32(0x7E00)
+    emit8(0x81)
+    emit8(0xF9)
+    emit32(2000)
+    emitJccLit(">=", scrollL)
+    emitJmp(doneL)
+
+    # CR: назад в начало текущей строки
+    emitLabel(crL)
+    emit8(0x89)
+    emit8(0xC8)
+    emit8(0x31)
+    emit8(0xD2)
+    emit8(0xBB)
+    emit32(80)
+    emit8(0xF7)
+    emit8(0xF3)
+    emit8(0x31)
+    emit8(0xD2)
+    emit8(0xB9)
+    emit32(80)
+    emit8(0xF7)
+    emit8(0xE1)
+    emit8(0xA3)
+    emit32(0x7E00)
+    emitJmp(doneL)
+
+    # LF: строкой вниз
+    emitLabel(lfL)
+    emit8(0x89)
+    emit8(0xC8)
+    emit8(0x31)
+    emit8(0xD2)
+    emit8(0xBB)
+    emit32(80)
+    emit8(0xF7)
+    emit8(0xF3)
+    emit8(0x40)
+    emit8(0xB9)
+    emit32(80)
+    emit8(0xF7)
+    emit8(0xE1)
+    emit8(0xA3)
+    emit32(0x7E00)
+    emit8(0x3D)
+    emit32(2000)
+    emitJccLit("<", doneL)
+
+    # прокрутка: строки 1..24 -> 0..23, нижнюю строку очистить, сдвиг -80
+    emitLabel(scrollL)
+    emit8(0xBE)
+    emit32(0xB8000 + 160)
+    emit8(0xBF)
+    emit32(0xB8000)
+    emit8(0xB9)
+    emit32(1920)
+    emit8(0x66)
+    emit8(0xF3)
+    emit8(0xA5)
+    emit8(0xBF)
+    emit32(0xB8000 + 3840)
+    emit8(0xB9)
+    emit32(80)
+    emit8(0x66)
+    emit8(0xB8)
+    emit8(0x20)
+    emit8(0x07)
+    emit8(0x66)
+    emit8(0xF3)
+    emit8(0xAB)
+    emit8(0x83)
+    emit8(0x2C)
+    emit8(0x25)
+    emit32(0x7E00)
+    emit8(80)
+    emitJmp(doneL)
+
+    emitLabel(doneL)
+    emit8(0x61)
+    emit8(0xC3)
+end
+
+# ===================== драйвер =====================
+
+# Генерация .text 32-битного BIOS-образа: функции, entry, телетайп-хелпер.
+# Контейнер (стаб + образ + ISO) собирает вызывающая сторона (cg_elf/main.z).
+func cgGenerateX8632() -> int
+    x32ProgramPrints = 0
+    x32TeleNeeded = 0
+    x32TeleEmitted = 0
+    x32TeleCallN = 0
+
+    var fs: int = cgH(H_FUNCS)
+    var fl: int = cgH(H_FUNCS + 1)
+    var fi: int = 0
+    while fi < fl
+        var fid: int = cgSide(fs + fi)
+        if cgTag(fid) == N_FUNC && cgF(fid, 11) == 0
+            cgX32Function(fid)
+            if cgErr != 0
+                return 1
+            end
+        end
+        fi = fi + 1
+    end
+
+    cgX32Entry()
+    if cgErr != 0
+        return 1
+    end
+    if x32TeleNeeded != 0
+        cgX32TeleHelper()
+    end
+    return 0
+end
+
+# ====================================================== real16 / BIOS flat ====
+#
+# C++ generateWide:9057..9073 (real16) + :9275..9306 (BIOS/Bare flat image) —
+# общая «генерация образа» для не-Linux целей бэкенда. Диспетчер в cg_elf.z
+# (cgGenerateWide) для appType != Linux передаёт управление сюда:
+#   * asm_word_size: 16 (real16) -> cgGenerateReal16 + cgR16BuildImage;
+#   * BIOS/Bare (wordSize 32) -> cgGenerateX8632 + fixups + cgBiosWriteFlatImage.
+func cgGenerateX8632Flat() -> int
+    if (cgH(H_FLAGS) & FLAG_REAL16) != 0
+        cgGenerateReal16()
+        if cgErr != 0
+            return 1
+        end
+        return 0
+    end
+    cgWordSize = 32
+    x32ProgramPrints = 0
+    x32TeleNeeded = 0
+    x32TeleEmitted = 0
+    x32TeleCallN = 0
+
+    var fs: int = cgH(H_FUNCS)
+    var fl: int = cgH(H_FUNCS + 1)
+    var fi: int = 0
+    while fi < fl
+        var fid: int = cgSide(fs + fi)
+        if cgTag(fid) == N_FUNC && cgF(fid, 11) == 0
+            cgX32Function(fid)
+            if cgErr != 0
+                return 1
+            end
+        end
+        fi = fi + 1
+    end
+
+    cgX32Entry()
+    if cgErr != 0
+        return 1
+    end
+    if x32TeleNeeded != 0
+        cgX32TeleHelper()
+    end
+    cgResolveFixups()
+    cgApplyFixups(0)
+    cgBiosWriteFlatImage()
+    return 0
+end
